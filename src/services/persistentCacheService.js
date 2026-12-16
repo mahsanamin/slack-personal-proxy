@@ -4,6 +4,7 @@ const logger = require('../utils/logger');
 
 class PersistentCacheService {
   constructor(directory) {
+    this.pending = new Map();
     this.dataDir = path.resolve(directory);
     this.channelsDir = path.join(this.dataDir, 'channels');
     this.threadsDir = path.join(this.dataDir, 'threads');
@@ -23,6 +24,43 @@ class PersistentCacheService {
     if (this.closed) throw new Error('Slack account changed during cache lookup');
     if (!/^[A-Za-z0-9_-]+(?:\.[0-9]+)?$/.test(value)) throw new Error('Invalid cache identifier');
     return value;
+  }
+
+  // Serialize the entire read/fetch/commit per stream, including retries
+  // after a failed sync. Other channels and threads can run independently.
+  async serialize(channelId, threadTs, load) {
+    const key = threadTs ? this._threadPath(channelId, threadTs) : this._channelPath(channelId);
+    const previous = this.pending.get(key);
+    const work = previous ? previous.then(load, load) : load();
+    this.pending.set(key, work);
+    try {
+      return await work;
+    } finally {
+      if (this.pending.get(key) === work) this.pending.delete(key);
+    }
+  }
+
+  // Replace data before advancing metadata. If the metadata write fails,
+  // replaying the same delta must not duplicate the already written rows.
+  _merge(file, incoming) {
+    let contents;
+    try {
+      contents = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      contents = '';
+    }
+    const rows = new Map();
+    for (const line of contents.split('\n')) {
+      if (!line) continue;
+      const row = JSON.parse(line);
+      rows.set(row.ts, row);
+    }
+    for (const row of incoming) rows.set(row.ts, row);
+    const sorted = [...rows.values()].sort((a, b) => Number(a.ts) - Number(b.ts));
+    fs.writeFileSync(file + '.tmp', sorted.map(row => JSON.stringify(row) + '\n').join(''));
+    fs.renameSync(file + '.tmp', file);
+    return sorted;
   }
 
   // --- Channel messages ---
@@ -55,17 +93,13 @@ class PersistentCacheService {
   appendMessages(channelId, slimMessages) {
     if (!slimMessages.length) return;
 
-    const filePath = this._channelPath(channelId);
-    const lines = slimMessages.map(m => JSON.stringify(m)).join('\n') + '\n';
-    fs.appendFileSync(filePath, lines, 'utf8');
-
-    // Update meta
-    const lastMsg = slimMessages[slimMessages.length - 1];
-    const meta = this.readMeta(channelId) || { lastTs: null, messageCount: 0, updatedAt: null };
-    meta.lastTs = lastMsg.ts;
-    meta.messageCount += slimMessages.length;
-    meta.updatedAt = new Date().toISOString();
-    this.writeMeta(channelId, meta);
+    const rows = this._merge(this._channelPath(channelId), slimMessages);
+    this.writeMeta(channelId, {
+      lastTs: rows.at(-1).ts,
+      messageCount: rows.length,
+      updatedAt: new Date().toISOString(),
+    });
+    return rows;
   }
 
   readLastMessages(channelId, count) {
@@ -117,16 +151,13 @@ class PersistentCacheService {
     const dir = this._threadDir(channelId);
     fs.mkdirSync(dir, { recursive: true });
 
-    const filePath = this._threadPath(channelId, threadTs);
-    const lines = slimReplies.map(m => JSON.stringify(m)).join('\n') + '\n';
-    fs.appendFileSync(filePath, lines, 'utf8');
-
-    const lastReply = slimReplies[slimReplies.length - 1];
-    const meta = this.readThreadMeta(channelId, threadTs) || { lastTs: null, replyCount: 0, updatedAt: null };
-    meta.lastTs = lastReply.ts;
-    meta.replyCount += slimReplies.length;
-    meta.updatedAt = new Date().toISOString();
-    this.writeThreadMeta(channelId, threadTs, meta);
+    const rows = this._merge(this._threadPath(channelId, threadTs), slimReplies);
+    this.writeThreadMeta(channelId, threadTs, {
+      lastTs: rows.at(-1).ts,
+      replyCount: rows.length,
+      updatedAt: new Date().toISOString(),
+    });
+    return rows;
   }
 
   readThreadReplies(channelId, threadTs, count) {

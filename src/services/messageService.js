@@ -51,35 +51,69 @@ class MessageService {
     return this._getRecentMessagesFromApi(channelId, count, includeThreads);
   }
 
-  async _getRecentMessagesWithPersistentCache(channelId, count, includeThreads) {
-    let totalApiCalls = 0;
-    const meta = this.persistentCache.readMeta(channelId);
+  // Keep oldest fixed across pages. History arrives newest first, so even
+  // one successful page can contain timestamps beyond an unseen gap.
+  async _syncPersistent(channelId, threadTs, count, read) {
+    const disk = this.persistentCache;
+    const meta = threadTs ? disk.readThreadMeta(channelId, threadTs) : disk.readMeta(channelId);
+    const oldest = meta?.lastTs || null;
+    const messages = new Map();
+    const seen = new Set();
+    let cursor = null;
+    let apiCalls = 0;
+    let truncated = false;
+    const pageSize = Math.min(200, config.persistentCache.maxFetchOnSync || 200);
+    const coldHistory = !threadTs && !oldest;
+    do {
+      budget.check();
+      const limit = coldHistory ? Math.min(pageSize, count - messages.size) : pageSize;
+      let request;
+      if (threadTs) request = this.slack.getThreadReplies(channelId, threadTs, limit, cursor, oldest);
+      else if (coldHistory && !cursor) request = this.slack.getConversationHistory(channelId, limit);
+      else request = this.slack.getConversationHistory(channelId, limit, cursor, oldest);
+      const page = await budget.wait(request);
+      apiCalls++;
+      for (const msg of page.messages || []) {
+        if (msg.ts !== threadTs && (!oldest || Number(msg.ts) > Number(oldest))) {
+          messages.set(msg.ts, msg);
+        }
+      }
+      // A cold history request only needs the requested recent window.
+      if (coldHistory && messages.size >= count) break;
+      cursor = page.next_cursor;
+      if (!cursor) {
+        truncated = Boolean(page.has_more);
+        break;
+      }
+      if (seen.has(cursor) || apiCalls >= config.maxPaginationCalls) {
+        truncated = true;
+        break;
+      }
+      seen.add(cursor);
+    } while (cursor);
 
-    let newMessages = [];
-    if (meta && meta.lastTs) {
-      // Delta fetch — only messages newer than lastTs
-      logger.info(`Persistent cache hit for ${channelId}, fetching delta since ${meta.lastTs}`);
-      const fetchLimit = config.persistentCache.maxFetchOnSync;
-      const history = await this.slack.getConversationHistory(channelId, fetchLimit, null, meta.lastTs);
-      totalApiCalls++;
-      // Filter out the message at lastTs itself (oldest is exclusive in Slack API, but be safe)
-      newMessages = (history.messages || []).filter(m => m.ts !== meta.lastTs);
+    const slim = await this._enrichAndSlim([...messages.values()]);
+    budget.check();
+    truncated ||= !this._canCache(read);
+    let rows;
+    if (!truncated && slim.length) {
+      rows = threadTs ? disk.appendThreadReplies(channelId, threadTs, slim) : disk.appendMessages(channelId, slim);
     } else {
-      // Cold start — fetch count messages
-      logger.info(`Persistent cache cold start for ${channelId}`);
-      const history = await this.slack.getConversationHistory(channelId, count);
-      totalApiCalls++;
-      newMessages = history.messages || [];
+      rows = threadTs ? disk.readThreadReplies(channelId, threadTs) : disk.readLastMessages(channelId, count);
+      if (slim.length) {
+        // Include partial progress in this response only.
+        const combined = new Map([...rows, ...slim].map(msg => [msg.ts, msg]));
+        rows = [...combined.values()].sort((a, b) => Number(a.ts) - Number(b.ts));
+      }
     }
+    return { rows: threadTs ? rows : rows.slice(-count), apiCalls, truncated, cached: !!oldest && !slim.length };
+  }
 
-    // Enrich, slim, sort oldest-first, append
-    if (newMessages.length > 0) {
-      const slim = await this._enrichAndSlim(newMessages);
-      this.persistentCache.appendMessages(channelId, slim);
-    }
-
-    // Read last N from file
-    const cachedMessages = this.persistentCache.readLastMessages(channelId, count);
+  async _getRecentMessagesWithPersistentCache(channelId, count, includeThreads) {
+    const sync = await this._trackRead(channelId, null, read =>
+      this.persistentCache.serialize(channelId, null, () => this._syncPersistent(channelId, null, count, read)));
+    let totalApiCalls = sync.apiCalls;
+    const cachedMessages = sync.rows;
 
     // If includeThreads, fetch thread data for messages with replies
     let threadsFetched = 0;
@@ -98,7 +132,7 @@ class MessageService {
               ...msg,
               is_thread_parent: true,
               thread_replies: threadResult.replies,
-              thread_truncated: false,
+              thread_truncated: threadResult.truncated || msg.reply_count > threadResult.replies.length,
             };
           }
           return { ...msg, is_thread_parent: false };
@@ -111,7 +145,8 @@ class MessageService {
       total_thread_replies: totalThreadReplies,
       parent_count: result.length,
       api_calls_made: totalApiCalls,
-      cached: meta && meta.lastTs ? newMessages.length === 0 : false,
+      cached: sync.cached,
+      truncated: sync.truncated,
       persistent_cache: true,
     };
   }
@@ -190,34 +225,11 @@ class MessageService {
   }
 
   _getThreadRepliesWithPersistentCache(channelId, threadTs) {
-    return this._trackRead(channelId, threadTs, read => this._syncReplies(channelId, threadTs, read));
-  }
-
-  async _syncReplies(channelId, threadTs, read) {
-    let apiCalls = 0;
-    const meta = this.persistentCache.readThreadMeta(channelId, threadTs);
-
-    let newReplies = [];
-    if (meta && meta.lastTs) {
-      const fetchLimit = config.persistentCache.maxFetchOnSync;
-      const result = await this.slack.getThreadReplies(channelId, threadTs, fetchLimit, null, meta.lastTs);
-      apiCalls++;
-      // Filter out thread parent and the message at lastTs
-      newReplies = (result.messages || []).filter(m => m.ts !== threadTs && m.ts !== meta.lastTs);
-    } else {
-      const result = await this.slack.getThreadReplies(channelId, threadTs, 200);
-      apiCalls++;
-      // Filter out thread parent
-      newReplies = (result.messages || []).filter(m => m.ts !== threadTs);
-    }
-
-    if (newReplies.length > 0) {
-      const slim = await this._enrichAndSlim(newReplies);
-      if (this._canCache(read)) this.persistentCache.appendThreadReplies(channelId, threadTs, slim);
-    }
-
-    const replies = this.persistentCache.readThreadReplies(channelId, threadTs);
-    return { replies, api_calls: apiCalls };
+    return this._trackRead(channelId, threadTs, read =>
+      this.persistentCache.serialize(channelId, threadTs, async () => {
+        const sync = await this._syncPersistent(channelId, threadTs, null, read);
+        return { replies: sync.rows, api_calls: sync.apiCalls, truncated: sync.truncated };
+      }));
   }
 
   async _getRecentMessagesFromApi(channelId, count, includeThreads) {
@@ -313,7 +325,7 @@ class MessageService {
     const parentUserName = await this.getUserName(parent.user);
 
     // Delta-fetch replies
-    const threadResult = await this._getThreadRepliesWithPersistentCache(channelId, threadTs);
+    const threadResult = await this._getThreadRepliesWithPersistentCache(channelId, parent.ts || threadTs);
     totalApiCalls += threadResult.api_calls;
 
     const replies = threadResult.replies;
@@ -323,7 +335,7 @@ class MessageService {
       replies,
       reply_count: replies.length,
       participants: [...new Set([parent.user, ...replies.map(r => r.user)].filter(Boolean))],
-      truncated: false,
+      truncated: threadResult.truncated || parent.reply_count > replies.length,
       api_calls_made: totalApiCalls,
       cached: false,
       persistent_cache: true,

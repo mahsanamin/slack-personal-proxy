@@ -69,6 +69,7 @@ async function getRecentMessages(req, res, next) {
         parent_message_count: result.parent_count,
         threads_fetched: result.threads_fetched,
         total_thread_replies: result.total_thread_replies,
+        ...(result.truncated ? { truncated: true, incomplete: true } : {}),
         cached: result.cached,
         api_calls_made: result.api_calls_made,
       }
