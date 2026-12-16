@@ -40,7 +40,7 @@ class Handler(BaseHTTPRequestHandler):
             "body": body,
         })
         if parsed.path == "/health":
-            return self.respond(200, {"status": "healthy"})
+            return self.respond(200, {"status": "healthy", "ready": True, "checked_at": "2026-01-01T00:00:00.000Z"})
         if self.headers.get("X-API-Key") != "spk_test_key":
             return self.respond(401, {"success": False, "error": {"code": "INVALID_API_KEY", "message": "Invalid key"}})
         if parsed.path == "/api/auth/test":
@@ -155,6 +155,21 @@ class SlackpTests(unittest.TestCase):
         result = self.run_cli("approval", "request-123")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(Handler.requests[-1]["path"], "/api/messages/dm/requests/request-123")
+
+    def test_health_remains_available_with_rejected_profile_key(self):
+        self.connect()
+        saved = json.loads(self.config.read_text())
+        saved["profiles"]["default"]["key"] = "wrong"
+        self.config.write_text(json.dumps(saved))
+        before = self.config.read_bytes()
+        status = self.run_cli("status")
+        self.assertEqual(status.returncode, 1)
+        self.assertEqual(json.loads(status.stderr)["error"]["code"], "INVALID_API_KEY")
+        health = self.run_cli("health")
+        self.assertEqual(health.returncode, 0, health.stderr)
+        self.assertTrue(json.loads(health.stdout)["ready"])
+        self.assertIsNone(Handler.requests[-1]["key"])
+        self.assertEqual(self.config.read_bytes(), before)
 
     def test_bad_key_is_not_saved(self):
         result = self.run_cli("connect", self.url, "--key-stdin", stdin="wrong\n")

@@ -47,7 +47,7 @@ All config is loaded from environment variables (`.env` file). See `.env.example
 | `REQUEST_BUDGET_SECONDS` | `20` | API read deadline including queue waits, retries and pagination. Optional enrichment stops 500 ms early. |
 | `USER_CACHE_TTL_SECONDS` | `300` | User list/profile TTL |
 | `THREAD_CACHE_TTL_SECONDS` | `120` | Thread data TTL |
-| `HEALTH_CACHE_TTL_SECONDS` | `300` | Health check TTL |
+| `HEALTH_CACHE_TTL_SECONDS` | `30` | Slack readiness cache in seconds, capped at 30 for success and 5 for failure. Set 0 to disable. |
 
 ## Persistent Cache
 

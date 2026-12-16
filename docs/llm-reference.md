@@ -43,7 +43,7 @@ Base URL: `https://<host>:8282`. All `/api/*` routes require header `X-API-Key: 
 
 ### Auth / System
 - `GET /api/auth/test` — Validate credentials and show workspace info.
-- `GET /health` — Health check (no auth).
+- `GET /live` checks the process. `GET /ready` returns 503 if Slack authentication fails. `GET /health` reports the same readiness in a 200 response. All three bypass API key auth.
 
 ## MCP Tools
 

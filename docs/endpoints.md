@@ -1,6 +1,6 @@
 # API Endpoints
 
-All `/api/*` routes require `X-API-Key` header. `/health`, `/guide` and `/docs` are public (inside the IP allowlist).
+All `/api/*` routes require `X-API-Key` header. `/live`, `/ready`, `/health`, `/guide` and `/docs` are public (inside the IP allowlist).
 
 Before polling anything, read the [consumer guide](../src/guide/consumer-guide.md) (also served at `/guide`): it lists which calls are cheap and which are heavy. Mention and activity answers are reused for 45 seconds and may come back `partial` after 20 seconds; see the `reused`, `age_seconds` and `partial` fields in `meta`.
 
@@ -107,7 +107,9 @@ All routes are still behind the global IP allowlist.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/health` | Health check (no auth) |
+| GET | `/live` | Container liveness. Returns 200 without calling Slack. |
+| GET | `/ready` | Returns 200 when Slack authentication succeeds and 503 otherwise. |
+| GET | `/health` | Same body as `/ready`, always HTTP 200 for `slackp health`. |
 | GET | `/docs` | Swagger UI (no auth, toggleable via `ENABLE_SWAGGER`) |
 | GET | `/docs.json` | Raw OpenAPI spec |
 
@@ -129,3 +131,14 @@ All error responses:
   "error": { "code": "ERROR_CODE", "message": "...", "details": {} }
 }
 ```
+
+### Diagnosing authentication
+
+Run `slackp health` to see `ready`, `slack_auth` and the UTC time Slack was checked
+(`checked_at`). The response time (`timestamp`) updates even on cache hits.
+A failed check reports `degraded` and expires within five seconds. Successful
+checks expire within 30 seconds. The next request checks Slack again.
+
+Run `slackp status` to check the configured client key and then Slack.
+HTTP 401 with `INVALID_API_KEY` means the proxy rejected the client key before
+checking Slack. The owner manages that key in Dashboard → API Keys.

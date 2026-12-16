@@ -32,7 +32,7 @@ ActivityService(slackClient, cache, messageService, whitelist)
 ## Request Flow
 
 1. **Helmet** + **CORS** + **JSON parsing** + **rate limiter** (all requests)
-2. `/health` and `/docs` bypass auth
+2. `/live`, `/ready`, `/health` and `/docs` bypass auth
 3. `/api/*` routes go through `authMiddleware` (X-API-Key, timing-safe compare)
 4. **Validator middleware** on individual routes (express-validator)
 5. **Controller** reads params, calls service, wraps in `formatSuccessResponse()`

@@ -4,7 +4,7 @@ const logger = require('../utils/logger');
 const { formatErrorResponse } = require('../utils/helpers');
 
 // This is a personal tool behind an IP allowlist + auth, so the limiter is lenient:
-//   - the dashboard UI and its data calls, plus /health, are never limited (the browser
+//   - the dashboard UI and its data calls, plus health probes, are never limited (the browser
 //     fires many calls per view: status, four Overview panels, background refreshes),
 //   - RATE_LIMIT_MAX_REQUESTS<=0 disables limiting entirely,
 //   - otherwise only /api/* (programmatic clients) is limited, generously.
@@ -19,7 +19,7 @@ if (config.rateLimit.maxRequests <= 0) {
     max: config.rateLimit.maxRequests,
     standardHeaders: true,
     legacyHeaders: false,
-    skip: (req) => req.path === '/health' || req.path.startsWith('/dashboard'),
+    skip: (req) => ['/live', '/health', '/ready'].includes(req.path) || req.path.startsWith('/dashboard'),
     handler: (req, res) => {
       res.status(429).json(
         formatErrorResponse(

@@ -11,7 +11,7 @@
 
 - All `/api/*` routes require `X-API-Key` header.
 - Auth check uses **timing-safe comparison** (`crypto.timingSafeEqual`) to prevent timing attacks.
-- `/health` and `/docs` are intentionally unauthenticated.
+- `/live`, `/ready`, `/health` and `/docs` are intentionally unauthenticated.
 
 ## Whitelist
 

@@ -20,10 +20,10 @@ jest.mock('../../../src/config', () => ({
   port: 3999,
   nodeEnv: 'test',
   logLevel: 'error',
-  slack: { botToken: 'xoxb-test-token', cookie: '', token: '' },
+  slack: { botToken: 'fixture', cookie: '', token: '' },
   apiKey: 'test-api-key',
   rateLimit: { windowMs: 60000, maxRequests: 100 },
-  enableCaching: false,
+  enableCaching: true,
   cache: { channelTtl: 300, userTtl: 300, threadTtl: 120, healthTtl: 300 },
   maxPaginationCalls: 10,
   whitelist: { readChannels: [], writeChannels: [], dmChannels: [], dmUsers: [] },
@@ -80,18 +80,8 @@ async function buildApp() {
     next();
   });
 
-  app.get('/health', async (req, res) => {
-    try {
-      const authResult = await req.services.slackClient.authTest();
-      res.json({
-        status: 'healthy',
-        slack_auth: 'valid',
-        slack_team: authResult.team,
-      });
-    } catch {
-      res.json({ status: 'healthy', slack_auth: 'error' });
-    }
-  });
+  app.locals.services = services;
+  app.use(require('../../../src/routes/health'));
 
   app.use('/api', authMiddleware, apiRoutes);
 
@@ -108,6 +98,50 @@ describe('Health endpoint', () => {
 
   beforeAll(async () => {
     app = await buildApp();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    app.locals.services.cacheService.close();
+  });
+
+  test('liveness bypasses Slack and readiness recovers on the same app', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.now());
+    const auth = jest.spyOn(app.locals.services.slackClient, 'authTest')
+      .mockResolvedValueOnce({ ok: true, team: 'TestTeam' })
+      .mockRejectedValueOnce(new Error('token_revoked'))
+      .mockResolvedValueOnce({ ok: true, team: 'TestTeam' });
+
+    await request(app).get('/live').expect(200);
+    expect(auth).not.toHaveBeenCalled();
+    await request(app).get('/ready').expect(200);
+    now.mockReturnValue(Date.now() + 30001);
+    const revoked = await request(app).get('/ready').expect(503);
+    expect(revoked.body).toMatchObject({ status: 'degraded', ready: false, slack_auth: 'error' });
+    expect(revoked.text).not.toContain('token_revoked');
+    await request(app).get('/live').expect(200);
+    now.mockReturnValue(Date.now() + 4000);
+    const cached = await request(app).get('/health').expect(200);
+    expect(cached.body.checked_at).toEqual(revoked.body.checked_at);
+    expect(Date.parse(cached.body.timestamp) - Date.parse(cached.body.checked_at)).toBe(4000);
+    expect(cached.body.ready).toBe(false);
+    expect(auth).toHaveBeenCalledTimes(2);
+
+    now.mockReturnValue(Date.now() + 1001);
+    const recovered = await request(app).get('/ready').expect(200);
+    expect(recovered.body).toMatchObject({ ready: true, slack_auth: 'valid' });
+    expect(Date.parse(recovered.body.checked_at)).toBe(Date.now());
+    expect(auth).toHaveBeenCalledTimes(3);
+  });
+
+  test('a rejected client key leaves Slack readiness unchanged', async () => {
+    const auth = jest.spyOn(app.locals.services.slackClient, 'authTest');
+    const bad = await request(app).get('/api/auth/test').set('X-API-Key', 'wrong').expect(401);
+    expect(bad.body.error.code).toBe('INVALID_API_KEY');
+    expect(auth).not.toHaveBeenCalled();
+    const ready = await request(app).get('/ready').expect(200);
+    expect(ready.body.ready).toBe(true);
+    expect(new Date(ready.body.checked_at).toISOString()).toBe(ready.body.checked_at);
   });
 
   test('GET /health returns healthy status', async () => {

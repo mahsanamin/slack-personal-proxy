@@ -66,7 +66,7 @@ const config = Object.freeze({
     channelListTtl: parseInt_(process.env.CHANNEL_LIST_TTL_SECONDS, 43200),
     userTtl: parseInt_(process.env.USER_CACHE_TTL_SECONDS, 300),
     threadTtl: parseInt_(process.env.THREAD_CACHE_TTL_SECONDS, 120),
-    healthTtl: parseInt_(process.env.HEALTH_CACHE_TTL_SECONDS, 300),
+    healthTtl: parseInt_(process.env.HEALTH_CACHE_TTL_SECONDS, 30),
     // How long mention/thread/activity answers are reused for the same question.
     activityTtl: parseInt_(process.env.ACTIVITY_CACHE_TTL_SECONDS, 45),
   }),

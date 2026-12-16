@@ -85,41 +85,7 @@ if (config.enableSwagger) {
   app.get('/docs.json', (req, res) => res.json(swaggerSpec));
 }
 
-// Health endpoint (no auth required)
-app.get('/health', async (req, res) => {
-  const { cacheService, slackClient } = req.services;
-  const { CACHE_PREFIXES } = require('./utils/constants');
-
-  // Check cache first
-  const cached = cacheService.get(CACHE_PREFIXES.HEALTH);
-  if (cached) {
-    return res.json({ ...cached, uptime: Math.floor(process.uptime()) });
-  }
-
-  let slackAuth = 'unknown';
-  let slackTeam = 'unknown';
-  try {
-    const authResult = await slackClient.authTest();
-    slackAuth = 'valid';
-    slackTeam = authResult.team;
-  } catch (err) {
-    slackAuth = 'error';
-    logger.warn(`Health check: Slack auth failed - ${err.message}`);
-  }
-
-  const healthData = {
-    status: 'healthy',
-    uptime: Math.floor(process.uptime()),
-    slack_auth: slackAuth,
-    slack_team: slackTeam,
-    cache_status: config.enableCaching ? 'operational' : 'disabled',
-    memory_usage_mb: Math.round(process.memoryUsage().rss / 1024 / 1024 * 10) / 10,
-    timestamp: new Date().toISOString(),
-  };
-
-  cacheService.set(CACHE_PREFIXES.HEALTH, healthData, config.cache.healthTtl);
-  res.json(healthData);
-});
+app.use(require('./routes/health'));
 
 // Management dashboard (session-authed UI + endpoints; opt-out via ENABLE_DASHBOARD=false)
 if (config.dashboard.enabled) {
