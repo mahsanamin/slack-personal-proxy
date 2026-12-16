@@ -9,6 +9,7 @@ class MessageService {
     this.slack = slackClient;
     this.pendingNames = new Map();
     this.pendingThreads = new Map();
+    this.activeReads = new Set();
     this.cache = cacheService;
     this.pagination = paginationService;
     this.whitelist = whitelistService;
@@ -115,7 +116,84 @@ class MessageService {
     };
   }
 
-  async _getThreadRepliesWithPersistentCache(channelId, threadTs) {
+  async _trackRead(channelId, threadTs, load) {
+    const read = { channelId, threadTs, generation: this.cache.generation };
+    this.activeReads.add(read);
+    try {
+      return await load(read);
+    } finally {
+      this.activeReads.delete(read);
+    }
+  }
+
+  _canCache(read) {
+    return !read.invalidated && read.generation === this.cache.generation && !budget.partial();
+  }
+
+  _invalidateThread(channelId, ts, deleting = false) {
+    // chat.delete only identifies the deleted message. Find its parent across
+    // all counts before evicting even slices that don't include that reply.
+    const prefix = CACHE_PREFIXES.THREAD + channelId + ':';
+    const affected = new Set([ts]);
+    const entries = [];
+    const possibleRoots = new Set();
+    for (const key of this.cache.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      const data = this.cache.get(key);
+      if (!data) continue;
+      const requested = key.slice(prefix.length).split(':')[0];
+      const parent = data.parent || data.parent_message;
+      const root = parent?.ts || requested;
+      entries.push({ key, requested, root });
+      if (requested === ts || (deleting && (parent?.latest_reply === ts ||
+          parent?.replies?.some(reply => reply.ts === ts) ||
+          data.replies.some(reply => reply.ts === ts)))) {
+        affected.add(root);
+      } else if (deleting && (data.truncated || parent?.reply_count > data.replies.length) &&
+          Number(root) < Number(ts) && (!parent.latest_reply || Number(ts) < Number(parent.latest_reply))) {
+        possibleRoots.add(root);
+      }
+    }
+    // A short slice may omit the deleted message. Only fall back to plausible
+    // incomplete threads when no variant identifies its parent.
+    const unknownParent = deleting && affected.size === 1 && !entries.some(entry => entry.root === ts);
+    if (unknownParent) {
+      for (const root of possibleRoots) affected.add(root);
+    }
+    for (const { key, requested, root } of entries) {
+      if (affected.has(root)) {
+        affected.add(requested);
+        if (this.cache.del) this.cache.del(key);
+        else this.cache.delete(key);
+      }
+    }
+
+    // A cold lookup by a reply permalink can resolve to an earlier parent.
+    // Until Slack responds, use known roots and timestamp ordering to rule
+    // out unrelated reads. A deletion with no known parent can match any.
+    const knownRoots = new Map(entries.map(entry => [entry.requested, entry.root]));
+    const pendingAffected = requested => {
+      if (unknownParent || affected.has(requested)) return true;
+      if (knownRoots.has(requested)) return affected.has(knownRoots.get(requested));
+      return [...affected].some(root => Number(root) < Number(requested));
+    };
+    for (const read of this.activeReads) {
+      if (read.channelId === channelId && pendingAffected(read.threadTs)) read.invalidated = true;
+    }
+    // The shared promise can still be settling after the loader finishes.
+    const pendingPrefix = `${this.cache.generation}:${prefix}`;
+    for (const key of this.pendingThreads.keys()) {
+      if (key.startsWith(pendingPrefix) && pendingAffected(key.slice(pendingPrefix.length))) {
+        this.pendingThreads.delete(key);
+      }
+    }
+  }
+
+  _getThreadRepliesWithPersistentCache(channelId, threadTs) {
+    return this._trackRead(channelId, threadTs, read => this._syncReplies(channelId, threadTs, read));
+  }
+
+  async _syncReplies(channelId, threadTs, read) {
     let apiCalls = 0;
     const meta = this.persistentCache.readThreadMeta(channelId, threadTs);
 
@@ -135,7 +213,7 @@ class MessageService {
 
     if (newReplies.length > 0) {
       const slim = await this._enrichAndSlim(newReplies);
-      this.persistentCache.appendThreadReplies(channelId, threadTs, slim);
+      if (this._canCache(read)) this.persistentCache.appendThreadReplies(channelId, threadTs, slim);
     }
 
     const replies = this.persistentCache.readThreadReplies(channelId, threadTs);
@@ -265,12 +343,12 @@ class MessageService {
     const generation = this.cache.generation;
     const key = `${generation}:${cacheKey}`;
     const reused = this.pendingThreads.has(key);
-    const data = await budget.shared(this.pendingThreads, key,
-      () => this._loadThread(channelId, threadTs, cacheKey, generation));
+    const data = await budget.shared(this.pendingThreads, key, () =>
+      this._trackRead(channelId, threadTs, read => this._loadThread(channelId, threadTs, cacheKey, read)));
     return reused ? { ...structuredClone(data), api_calls_made: 0 } : data;
   }
 
-  async _loadThread(channelId, threadTs, cacheKey, generation) {
+  async _loadThread(channelId, threadTs, cacheKey, read) {
     logger.info(`Fetching complete thread ${threadTs}`);
     // The first replies page already contains the parent.
     const result = await this.pagination.fetchAllReplies(this.slack, channelId, threadTs, 10);
@@ -298,7 +376,7 @@ class MessageService {
       api_calls_made: result.api_calls,
     };
 
-    if (!budget.partial() && generation === this.cache.generation) {
+    if (this._canCache(read)) {
       this.cache.set(cacheKey, threadData, config.cache.threadTtl);
     }
 
@@ -320,6 +398,11 @@ class MessageService {
       }
     }
 
+    return this._trackRead(channelId, threadTs, read =>
+      this._loadReplies(channelId, threadTs, count, oldest, cacheKey, read));
+  }
+
+  async _loadReplies(channelId, threadTs, count, oldest, cacheKey, read) {
     let allMessages = [];
     let cursor = null;
     let apiCalls = 0;
@@ -366,7 +449,7 @@ class MessageService {
       api_calls_made: apiCalls,
     };
 
-    if (cacheKey && !budget.partial()) {
+    if (cacheKey && this._canCache(read)) {
       this.cache.set(cacheKey, result, config.cache.threadTtl);
     }
 
@@ -433,7 +516,24 @@ class MessageService {
     }
 
     logger.info(`Deleting message ${messageTs} from ${channelId}`);
-    return await this.slack.deleteMessage(channelId, messageTs);
+    const result = await this.slack.deleteMessage(channelId, messageTs);
+    if (result.ok) {
+      this._invalidateThread(channelId, messageTs, true);
+      try {
+        this.persistentCache?.removeThreadMessage(channelId, messageTs);
+      } catch (error) {
+        // Slack already deleted the message. Do not invite a retry of the write.
+        logger.warn('Could not update saved thread after deletion', { code: error.code });
+      }
+    }
+    return result;
+  }
+
+  async _postMessage(channelId, text, threadTs) {
+    const result = await this.slack.postMessage(channelId, text, threadTs);
+    const root = result.message?.thread_ts || threadTs;
+    if (result.ok && root) this._invalidateThread(channelId, root);
+    return { ok: result.ok, channel: result.channel, ts: result.ts, message: result.message };
   }
 
   async sendMessage(channelId, text, threadTs = null, apiKeyId = null) {
@@ -457,14 +557,7 @@ class MessageService {
 
     logger.info(`Sending message to ${channelId}${threadTs ? ` (thread: ${threadTs})` : ''}`);
 
-    const result = await this.slack.postMessage(channelId, text, threadTs);
-
-    return {
-      ok: result.ok,
-      channel: result.channel,
-      ts: result.ts,
-      message: result.message,
-    };
+    return this._postMessage(channelId, text, threadTs);
   }
 
   async sendDirectMessage(target, text, threadTs = null, apiKeyId = null) {
@@ -484,13 +577,7 @@ class MessageService {
       throw { ...ERROR_CODES.USER_NOT_FOUND, details: { user: target } };
     }
     logger.info(`Sending direct message to ${normalized} (${channel.id})`);
-    const result = await this.slack.postMessage(channel.id, text, threadTs);
-    return {
-      ok: result.ok,
-      channel: result.channel,
-      ts: result.ts,
-      message: result.message,
-    };
+    return this._postMessage(channel.id, text, threadTs);
   }
 
   async sendApprovedDirectMessage(userId, text, threadTs = null) {
@@ -502,13 +589,7 @@ class MessageService {
       throw { ...ERROR_CODES.USER_NOT_FOUND, details: { user: userId } };
     }
     logger.info(`Sending owner-approved direct message to ${userId} (${channel.id})`);
-    const result = await this.slack.postMessage(channel.id, text, threadTs);
-    return {
-      ok: result.ok,
-      channel: result.channel,
-      ts: result.ts,
-      message: result.message,
-    };
+    return this._postMessage(channel.id, text, threadTs);
   }
 
   async getUserName(userId) {

@@ -141,6 +141,28 @@ class PersistentCacheService {
     }
   }
 
+  removeThreadMessage(channelId, messageTs) {
+    // Delta fetches cannot report deletions. Preserve older replies that may
+    // no longer fit in a cold fetch, and rewind the cursor for a deleted tail.
+    const dir = this._threadDir(channelId);
+    if (!fs.existsSync(dir)) return;
+    for (const file of fs.readdirSync(dir)) {
+      if (!file.endsWith('.jsonl')) continue;
+      const root = file.slice(0, -6);
+      const replies = this.readThreadReplies(channelId, root);
+      const remaining = root === messageTs ? [] : replies.filter(reply => reply.ts !== messageTs);
+      if (remaining.length === replies.length) continue;
+      const target = this._threadPath(channelId, root);
+      fs.writeFileSync(target + '.tmp', remaining.map(reply => JSON.stringify(reply) + '\n').join(''));
+      fs.renameSync(target + '.tmp', target);
+      this.writeThreadMeta(channelId, root, {
+        lastTs: remaining.at(-1)?.ts || null,
+        replyCount: remaining.length,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  }
+
   // --- Stats ---
 
   getStats() {

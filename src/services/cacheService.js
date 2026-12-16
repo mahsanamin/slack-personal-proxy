@@ -27,6 +27,10 @@ class CacheService {
     return this.cache.set(key, value, ttl);
   }
 
+  keys() {
+    return this.enabled ? this.cache.keys() : [];
+  }
+
   del(key) {
     if (!this.enabled) return 0;
     return this.cache.del(key);
