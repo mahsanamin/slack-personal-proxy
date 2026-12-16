@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const config = require('../config');
 const logger = require('../utils/logger');
 
@@ -24,8 +25,9 @@ class PaginationService {
         break;
       }
 
+      budget.check();
       callCount++;
-      const response = await apiFn({ cursor });
+      const response = await budget.wait(apiFn({ cursor }));
 
       const items =
         response.items || response.messages || response.users || response.channels || [];

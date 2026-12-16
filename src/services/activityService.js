@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const config = require('../config');
 const logger = require('../utils/logger');
 const { filterMatches } = require('./keyAccess');
@@ -17,7 +18,7 @@ class ActivityService {
     logger.info(`Fetching threads participated in by ${userId} (count=${count})`);
 
     // Stop fetching threads after the request budget and return what we have, marked partial.
-    const deadline = Date.now() + config.requestBudgetMs;
+    const deadline = Math.min(budget.optionalDeadline(), performance.now() + config.requestBudgetMs);
     let partial = false;
 
     // Fetch generously — most results are non-thread messages that get filtered out
@@ -57,11 +58,11 @@ class ActivityService {
 
     const threads = [];
     for (const [, thread] of seenThreads) {
-      if (Date.now() >= deadline) { partial = true; break; }
+      if (performance.now() >= deadline) { partial = true; break; }
       try {
-        const threadData = await this.messageService.getCompleteThread(
+        const threadData = await budget.optional(() => this.messageService.getCompleteThread(
           thread.channel_id, thread.thread_ts
-        );
+        ));
         apiCalls += threadData.api_calls_made || 0;
 
         // Find reply numbers
@@ -104,7 +105,7 @@ class ActivityService {
       total_threads: threads.length,
       threads_with_new_activity: threads.filter(t => t.thread_stats.new_replies_since_your_last > 0).length,
       api_calls_made: apiCalls,
-      partial,
+      partial: partial || budget.partial(),
     };
   }
 
@@ -114,7 +115,7 @@ class ActivityService {
 
     logger.info(`Fetching threads started by ${userId} (count=${count})`);
 
-    const deadline = Date.now() + config.requestBudgetMs;
+    const deadline = Math.min(budget.optionalDeadline(), performance.now() + config.requestBudgetMs);
     let partial = false;
 
     // Fetch generously — most results are non-thread messages that get filtered out
@@ -155,7 +156,7 @@ class ActivityService {
 
     const threads = [];
     for (const [, thread] of seenThreads) {
-      if (includeReplies && Date.now() >= deadline) {
+      if (includeReplies && performance.now() >= deadline) {
         // Out of time: keep the thread's basics, skip its replies.
         partial = true;
         threads.push(thread);
@@ -163,9 +164,9 @@ class ActivityService {
       }
       if (includeReplies) {
         try {
-          const threadData = await this.messageService.getCompleteThread(
+          const threadData = await budget.optional(() => this.messageService.getCompleteThread(
             thread.channel_id, thread.thread_ts
-          );
+          ));
           apiCalls += threadData.api_calls_made || 0;
 
           threads.push({
@@ -192,7 +193,7 @@ class ActivityService {
       threads,
       total_threads: threads.length,
       api_calls_made: apiCalls,
-      partial,
+      partial: partial || budget.partial(),
     };
   }
 }

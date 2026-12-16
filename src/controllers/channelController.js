@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const { formatSuccessResponse, parseBoolean } = require('../utils/helpers');
 const { compactRecentMessage, compactMessage } = require('../utils/compactThread');
 const { resolveAccess } = require('../services/keyAccess');
@@ -52,7 +53,7 @@ async function getRecentMessages(req, res, next) {
     // Try to get channel name
     let channelName;
     try {
-      const info = await channelService.getChannelInfo(channelId);
+      const info = await budget.optional(() => channelService.getChannelInfo(channelId));
       channelName = info.name;
     } catch (_) {
       channelName = channelId;

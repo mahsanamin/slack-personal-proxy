@@ -42,6 +42,7 @@ function register(server, services, access) {
           }
         }
 
+        if (result.partial) lines.push('Partial results. Retry for missing names.');
         if (result.truncated) {
           lines.push('_(Thread was truncated due to length)_');
         }

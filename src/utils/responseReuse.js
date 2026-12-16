@@ -1,3 +1,4 @@
+const budget = require('./readBudget');
 const crypto = require('crypto');
 
 /**
@@ -28,19 +29,16 @@ async function reuse(cache, parts, ttlSeconds, compute) {
     }
   }
 
-  if (!inflight.has(key)) {
-    const work = (async () => {
-      const value = await compute();
-      if (ttlSeconds > 0 && !(value && value.partial)) {
-        cache.set(key, { value, at: Date.now() }, ttlSeconds);
-      }
-      return value;
-    })().finally(() => inflight.delete(key));
-    inflight.set(key, work);
-    return { value: await work, reused: false, ageSeconds: 0 };
-  }
-
-  return { value: await inflight.get(key), reused: true, ageSeconds: 0 };
+  const reused = inflight.has(key);
+  const value = await budget.shared(inflight, key, async () => {
+    const result = await compute();
+    budget.check();
+    if (ttlSeconds > 0 && !result?.partial && !budget.partial()) {
+      cache.set(key, { value: result, at: Date.now() }, ttlSeconds);
+    }
+    return result;
+  });
+  return { value, reused, ageSeconds: 0 };
 }
 
 module.exports = { reuse };

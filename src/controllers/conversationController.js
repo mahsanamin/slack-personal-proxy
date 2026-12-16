@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const { formatSuccessResponse, parseBoolean } = require('../utils/helpers');
 const { compactMessage, compactContextResult } = require('../utils/compactThread');
 const { ERROR_CODES } = require('../utils/constants');
@@ -87,29 +88,11 @@ async function getContext(req, res, next) {
     const slackClient = req.services.slackClient;
     let apiCalls = 0;
 
-    // Fetch messages around the target
-    // "latest" = messageTs gives us the target + messages before it
-    const beforeResult = await slackClient.getConversationHistory(channelId, before + 1, null);
-    apiCalls++;
-
-    // We need to use the Slack API with oldest/latest params for precise context
-    // Fetch messages before target
-    const beforeMessages = await slackClient.client.conversations.history({
-      channel: channelId,
-      latest: messageTs,
-      inclusive: true,
-      limit: before + 1,
-    });
-    apiCalls++;
-
-    // Fetch messages after target
-    const afterMessages = await slackClient.client.conversations.history({
-      channel: channelId,
-      oldest: messageTs,
-      inclusive: true,
-      limit: after + 1,
-    });
-    apiCalls++;
+    const beforeMessages = await slackClient.getConversationHistory(
+      channelId, before + 1, null, null, messageTs, true);
+    const afterMessages = await slackClient.getConversationHistory(
+      channelId, after + 1, null, messageTs, null, true);
+    apiCalls += 2;
 
     const beforeMsgs = (beforeMessages.messages || []).reverse();
     const afterMsgs = (afterMessages.messages || []);
@@ -143,7 +126,7 @@ async function getContext(req, res, next) {
     // If target is in a thread, also fetch the complete thread
     if (isInThread) {
       try {
-        const threadData = await messageService.getCompleteThread(channelId, targetMsg.thread_ts);
+        const threadData = await budget.optional(() => messageService.getCompleteThread(channelId, targetMsg.thread_ts));
         apiCalls += threadData.api_calls_made || 0;
         const targetPos = threadData.replies?.findIndex(r => r.ts === messageTs);
         result.thread_context = {

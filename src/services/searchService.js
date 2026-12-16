@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const logger = require('../utils/logger');
 const { isScoped, filterMatches } = require('./keyAccess');
 
@@ -29,6 +30,7 @@ class SearchService {
 
     const seenThreads = new Set();
     const results = [];
+    let partial = false;
 
     for (const match of enrichResult.matches) {
       const channelId = match.channel?.id;
@@ -59,10 +61,15 @@ class SearchService {
 
       // Fetch thread context if requested and message is in a thread
       if (includeThreads && isInThread && channelId && match.thread_ts) {
+        if (performance.now() >= budget.optionalDeadline()) {
+          partial = true;
+          results.push(resultItem);
+          continue;
+        }
         try {
-          const threadData = await this.messageService.getCompleteThread(
+          const threadData = await budget.optional(() => this.messageService.getCompleteThread(
             channelId, match.thread_ts
-          );
+          ));
           apiCalls += threadData.api_calls_made || 0;
 
           resultItem.thread_context = {
@@ -84,6 +91,7 @@ class SearchService {
 
     return {
       results,
+      partial: partial || budget.partial(),
       // For a scoped key, Slack's total would count matches it may not see, so report what we return.
       total_matches: scoped ? visible.length : searchResult.total,
       query,

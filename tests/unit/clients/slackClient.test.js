@@ -47,7 +47,7 @@ describe('SlackClient per-method queues', () => {
       { ts: '1.1', permalink: 'https://x/archives/C1/p1?thread_ts=1.1', channel: { id: 'C1' } },
       { ts: '2.2', permalink: 'https://x/archives/C1/p2?thread_ts=2.2', channel: { id: 'C1' } },
     ];
-    const result = await client.enrichSearchMatches(matches, { fetchReplyCounts: true, deadline: Date.now() - 1 });
+    const result = await client.enrichSearchMatches(matches, { fetchReplyCounts: true, deadline: performance.now() - 1 });
     expect(client.getMessage).not.toHaveBeenCalled();
     expect(result.partial).toBe(true);
     expect(result.matches).toHaveLength(2);

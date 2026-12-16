@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const { WebClient } = require('@slack/web-api');
 const config = require('../config');
 const logger = require('../utils/logger');
@@ -19,30 +20,39 @@ class SlackClient {
     this._throttleMs = config.slackThrottleMs || 100;
   }
 
-  /**
-   * Run a Slack call through its method's queue: one at a time per method, with a minimum
-   * gap between calls. When Slack answers 429 the Slack library waits out Retry-After
-   * inside fn, which holds up that one method only.
-   */
+  // The SDK must not sleep on 429 or replay writes. Keep Retry-After local
+  // to the method and only retry a read if the wait fits its remaining time.
   _throttle(fn, method = 'default') {
+    const write = ['chat.postMessage', 'chat.delete', 'conversations.open'].includes(method);
     let q = this._queues.get(method);
     if (!q) {
-      q = { tail: Promise.resolve(), last: 0 };
+      q = { tail: Promise.resolve(), next: 0 };
       this._queues.set(method, q);
     }
-    // A failed Slack request must reject only its own caller. Keep the queue itself
-    // fulfilled so one unsupported/expired API call does not poison every later call.
-    const request = q.tail.catch(() => undefined).then(async () => {
-      const elapsed = Date.now() - q.last;
-      if (elapsed < this._throttleMs) {
-        await new Promise(r => setTimeout(r, this._throttleMs - elapsed));
+    const request = q.tail.then(async () => {
+      for (let attempt = 0; ; attempt++) {
+        if (!write) budget.check();
+        const delay = q.next - performance.now();
+        if (delay > 0) {
+          if (!write && q.next >= budget.deadline()) throw budget.timeout();
+          const pause = new Promise(resolve => setTimeout(resolve, Math.ceil(delay)));
+          await (write ? pause : budget.wait(pause));
+        }
+        if (!write) budget.check();
+        q.next = performance.now() + this._throttleMs;
+        noteSlackCall(method);
+        try {
+          return await fn();
+        } catch (err) {
+          if (err.code !== 'slack_webapi_rate_limited_error') throw err;
+          q.next = Math.max(q.next, performance.now() + err.retryAfter * 1000);
+          if (write) throw err;
+          if (attempt >= 3 || q.next >= budget.deadline()) throw budget.timeout();
+        }
       }
-      q.last = Date.now();
-      noteSlackCall(method);
-      return fn();
     });
     q.tail = request.catch(() => undefined);
-    return request;
+    return write ? request : budget.wait(request);
   }
 
   /**
@@ -58,11 +68,9 @@ class SlackClient {
     const token = source.token || '';
 
     const clientOptions = {
-      retryConfig: {
-        retries: 3,
-        factor: 2,
-        randomize: true,
-      },
+      retryConfig: { retries: 0 },
+      rejectRateLimitedCalls: true,
+      timeout: config.requestBudgetMs || 20000,
     };
 
     if (botToken) {
@@ -142,12 +150,13 @@ class SlackClient {
     return result;
   }
 
-  async getConversationHistory(channelId, limit = 100, cursor = null, oldest = null, latest = null) {
+  async getConversationHistory(channelId, limit = 100, cursor = null, oldest = null, latest = null, inclusive = false) {
     return this._throttle(async () => {
       const params = { channel: channelId, limit };
       if (cursor) params.cursor = cursor;
       if (oldest) params.oldest = oldest;
       if (latest) params.latest = latest;
+      if (inclusive) params.inclusive = true;
 
       const result = await this.client.conversations.history(params);
       return {
@@ -208,9 +217,10 @@ class SlackClient {
         if (!(match.thread_ts && match.thread_ts === match.ts)) continue;
         const channelId = match.channel?.id;
         if (!channelId) continue;
-        if (deadline && Date.now() >= deadline) { partial = true; break; }
+        if (deadline && performance.now() >= deadline) { partial = true; break; }
         try {
-          const msg = await this.getMessage(channelId, match.ts);
+          const msg = await budget.optional(() => this.getMessage(channelId, match.ts), null);
+          if (budget.partial()) { partial = true; break; }
           apiCalls++;
           if (msg && msg.ts === match.ts) {
             match.reply_count = msg.reply_count || 0;

@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const config = require('../config');
 const logger = require('../utils/logger');
 const { CACHE_PREFIXES } = require('../utils/constants');
@@ -14,7 +15,6 @@ class ChannelService {
     // Optional disk copies of the two lists.
     this.listStore = listStore;
     this.memberStore = memberStore;
-    this._inflight = { all: null, member: null };
   }
 
   // Disk survives restarts. A running crawl also belongs to one WebClient,
@@ -26,7 +26,12 @@ class ChannelService {
     if (this._account !== account || this._client !== client) {
       this._account = account;
       this._client = client;
-      this._inflight = { all: null, member: null };
+      const loads = new Map();
+      this._inflight = {
+        loads,
+        get all() { return loads.get('all')?.work; },
+        get member() { return loads.get('member')?.work; },
+      };
     }
     return this._inflight;
   }
@@ -59,14 +64,13 @@ class ChannelService {
     const found = new Set(channels.map((ch) => ch.id));
     if (![...access.readable].some((id) => !found.has(id))) return;
     try {
-      const pending = this.listMemberChannels();
       if (data.stale && !this._saved(CACHE_PREFIXES.MEMBER_CHANNEL_LIST, this.memberStore)) {
         // A cold member lookup should not block a usable workspace snapshot.
-        pending.catch(err => logger.warn(`Member lookup failed: ${err.message}`));
+        budget.background(() => this.listMemberChannels()).catch(err => logger.warn(`Member lookup failed: ${err.message}`));
         data.incomplete = true;
         return;
       }
-      const members = await pending;
+      const members = await this.listMemberChannels();
       data.fetched_at = Math.min(data.fetched_at, members.fetched_at);
       if (members.stale) data.stale = true;
       if (members.truncated) data.truncated = true;
@@ -123,7 +127,7 @@ class ChannelService {
     const old = current && Date.now() - current.fetched_at > 3600 * 1000;
     const needed = !current || !current.fresh || (force && old);
     if (!needed || this._inflight.all) return;
-    this._loadChannelList({ refresh: Boolean(current) }).catch((err) => {
+    budget.background(() => this._loadChannelList({ refresh: Boolean(current) })).catch((err) => {
       logger.warn(`Background channel list build failed: ${err.message}`);
     });
   }
@@ -144,14 +148,15 @@ class ChannelService {
     const saved = !refresh && this._saved(cacheKey, store);
     if (saved && !saved.stale) return saved;
 
+    const read = () => budget.shared(context.loads, slot,
+      () => this._fetchList({ context, cacheKey, store, fetchItems, label }));
+    if (!saved) return read();
+
+    // A stale snapshot returns immediately. Its refresh has a background owner.
     if (!context[slot]) {
-      context[slot] = this._fetchList({ context, cacheKey, store, fetchItems, label })
-        .finally(() => { context[slot] = null; });
-      if (saved) {
-        context[slot].catch(err => logger.warn(`Background refresh of ${label} failed: ${err.message}`));
-      }
+      budget.background(read).catch(err => logger.warn(`Background refresh of ${label} failed: ${err.message}`));
     }
-    return saved || context[slot];
+    return saved;
   }
 
   async _fetchList({ context, cacheKey, store, fetchItems, label }) {

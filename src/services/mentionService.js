@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const config = require('../config');
 const logger = require('../utils/logger');
 const { isScoped, filterMatches } = require('./keyAccess');
@@ -16,7 +17,7 @@ class MentionService {
 
     logger.info(`Fetching mentions for ${userId} (count=${count}, threads=${includeThreads})`);
 
-    const deadline = Date.now() + config.requestBudgetMs;
+    const deadline = Math.min(budget.optionalDeadline(), performance.now() + config.requestBudgetMs);
     let partial = false;
 
     const scoped = isScoped(access);
@@ -51,12 +52,12 @@ class MentionService {
         created_at: match.ts ? new Date(parseFloat(match.ts) * 1000).toISOString() : null,
       };
 
-      if (includeThreads && isThreadReply && channelId && match.thread_ts && Date.now() >= deadline) {
+      if (includeThreads && isThreadReply && channelId && match.thread_ts && performance.now() >= deadline) {
         // Out of time: keep the mention, skip its thread.
         partial = true;
       } else if (includeThreads && isThreadReply && channelId && match.thread_ts) {
         try {
-          const threadData = await this.messageService.getCompleteThread(channelId, match.thread_ts);
+          const threadData = await budget.optional(() => this.messageService.getCompleteThread(channelId, match.thread_ts));
           apiCalls += threadData.api_calls_made || 0;
 
           const replyIndex = threadData.replies?.findIndex(r => r.ts === match.ts);
@@ -82,7 +83,7 @@ class MentionService {
       grouped_by_channel: channelCounts,
       total_mentions: scoped ? visible.length : searchResult.total,
       api_calls_made: apiCalls,
-      partial,
+      partial: partial || budget.partial(),
     };
   }
 
@@ -92,7 +93,7 @@ class MentionService {
 
     logger.info(`Fetching mention threads for ${userId} (count=${count})`);
 
-    const deadline = Date.now() + config.requestBudgetMs;
+    const deadline = Math.min(budget.optionalDeadline(), performance.now() + config.requestBudgetMs);
     let partial = false;
 
     const scoped = isScoped(access);
@@ -130,11 +131,11 @@ class MentionService {
 
     const threads = [];
     for (const [, thread] of seenThreads) {
-      if (Date.now() >= deadline) { partial = true; break; }
+      if (performance.now() >= deadline) { partial = true; break; }
       try {
-        const threadData = await this.messageService.getCompleteThread(
+        const threadData = await budget.optional(() => this.messageService.getCompleteThread(
           thread.channel_id, thread.thread_ts
-        );
+        ));
         apiCalls += threadData.api_calls_made || 0;
 
         // Find reply numbers for each mention
@@ -173,7 +174,7 @@ class MentionService {
       threads,
       total_threads: threads.length,
       api_calls_made: apiCalls,
-      partial,
+      partial: partial || budget.partial(),
     };
   }
 
@@ -216,9 +217,9 @@ class MentionService {
 
       if (includeThreads && isThreadReply && match.channel?.id && match.thread_ts) {
         try {
-          const threadData = await this.messageService.getCompleteThread(
+          const threadData = await budget.optional(() => this.messageService.getCompleteThread(
             match.channel.id, match.thread_ts
-          );
+          ));
           apiCalls += threadData.api_calls_made || 0;
           mention.complete_thread = {
             parent: threadData.parent,

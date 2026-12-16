@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const config = require('../config');
 const logger = require('../utils/logger');
 const { CACHE_PREFIXES, ERROR_CODES } = require('../utils/constants');
@@ -86,7 +87,9 @@ class MessageService {
     const result = includeThreads
       ? await Promise.all(cachedMessages.map(async (msg) => {
           if (msg.reply_count > 0) {
-            const threadResult = await this._getThreadRepliesWithPersistentCache(channelId, msg.ts || msg.thread_ts);
+            const threadResult = await budget.optional(
+              () => this._getThreadRepliesWithPersistentCache(channelId, msg.ts || msg.thread_ts), null);
+            if (!threadResult) return { ...msg, is_thread_parent: true, thread_truncated: true };
             threadsFetched++;
             totalThreadReplies += threadResult.replies.length;
             totalApiCalls += threadResult.api_calls;
@@ -176,7 +179,8 @@ class MessageService {
         const userName = await this.getUserName(msg.user);
 
         if (msg.reply_count && msg.reply_count > 0) {
-          const threadData = await this._getCompleteThreadFromApi(channelId, msg.ts, msg);
+          const threadData = await budget.optional(() => this._getCompleteThreadFromApi(channelId, msg.ts, msg), null);
+          if (!threadData) return { ...msg, user_name: userName, is_thread_parent: true, thread_truncated: true };
           totalApiCalls += threadData.api_calls_made;
 
           threadsFetched++;
@@ -260,15 +264,10 @@ class MessageService {
 
     const generation = this.cache.generation;
     const key = `${generation}:${cacheKey}`;
-    const pending = this.pendingThreads.get(key);
-    if (pending) {
-      const data = await pending;
-      return { ...structuredClone(data), api_calls_made: 0 };
-    }
-    const load = this._loadThread(channelId, threadTs, cacheKey, generation)
-      .finally(() => this.pendingThreads.delete(key));
-    this.pendingThreads.set(key, load);
-    return load;
+    const reused = this.pendingThreads.has(key);
+    const data = await budget.shared(this.pendingThreads, key,
+      () => this._loadThread(channelId, threadTs, cacheKey, generation));
+    return reused ? { ...structuredClone(data), api_calls_made: 0 } : data;
   }
 
   async _loadThread(channelId, threadTs, cacheKey, generation) {
@@ -295,10 +294,11 @@ class MessageService {
       reply_count: enrichedReplies.length,
       participants: [...new Set([parent.user, ...enrichedReplies.map(r => r.user)].filter(Boolean))],
       truncated: result.truncated,
+      ...(budget.partial() && { partial: true }),
       api_calls_made: result.api_calls,
     };
 
-    if (generation === this.cache.generation) {
+    if (!budget.partial() && generation === this.cache.generation) {
       this.cache.set(cacheKey, threadData, config.cache.threadTtl);
     }
 
@@ -327,6 +327,7 @@ class MessageService {
     const perPage = Math.min(count + 1, 200);
 
     do {
+      budget.check();
       const batch = await this.slack.getThreadReplies(channelId, threadTs, perPage, cursor, oldest);
       apiCalls++;
       allMessages = allMessages.concat(batch.messages || []);
@@ -365,7 +366,7 @@ class MessageService {
       api_calls_made: apiCalls,
     };
 
-    if (cacheKey) {
+    if (cacheKey && !budget.partial()) {
       this.cache.set(cacheKey, result, config.cache.threadTtl);
     }
 
@@ -381,6 +382,7 @@ class MessageService {
     let hasMore = false;
 
     do {
+      budget.check();
       const batch = await this.slack.getConversationHistory(channelId, Math.min(count - allMessages.length, 200), cursor, oldest, latest);
       apiCalls++;
       allMessages = allMessages.concat(batch.messages || []);
@@ -520,12 +522,8 @@ class MessageService {
     // cache fills so duplicate calls don't block the users.info queue.
     const generation = this.cache.generation;
     const key = `${generation}:${userId}`;
-    if (!this.pendingNames.has(key)) {
-      const lookup = this._fetchUserName(userId, cacheKey, generation)
-        .finally(() => this.pendingNames.delete(key));
-      this.pendingNames.set(key, lookup);
-    }
-    return this.pendingNames.get(key);
+    return budget.optional(() => budget.shared(this.pendingNames, key,
+      () => this._fetchUserName(userId, cacheKey, generation)), userId);
   }
 
   async _fetchUserName(userId, cacheKey, generation) {
@@ -535,6 +533,7 @@ class MessageService {
       if (generation === this.cache.generation) this.cache.set(cacheKey, name, config.cache.userTtl);
       return name;
     } catch (err) {
+      if (err.code === 'READ_TIMEOUT') throw err;
       logger.error(`Failed to get user ${userId}: ${err.message}`);
       return 'Unknown';
     }

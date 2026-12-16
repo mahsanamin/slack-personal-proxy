@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 const logger = require('../utils/logger');
 const { runWithContext, currentContext } = require('../utils/requestContext');
 
@@ -39,8 +40,12 @@ function requestLog(req, res, next) {
     }
 
     res.once('finish', () => logRequest(false));
-    res.once('close', () => logRequest(!res.writableFinished));
-    next();
+    const reader = new AbortController();
+    res.once('close', () => {
+      if (!res.writableFinished) reader.abort();
+      logRequest(!res.writableFinished);
+    });
+    budget.run(next, reader);
   });
 }
 

@@ -76,12 +76,12 @@ to know that someone mentioned you. Open the thread only for new mentions.
 - It keeps recent answers for mentions and activity requests for about 45 seconds. A
   repeat of the same request in that window is free. The answer says `"reused": true` and
   `"age_seconds"`.
-- It stops starting new work on a mention or activity request after about 20 seconds and
-  returns what it has, with `"partial": true`. A partial answer is missing some threads. It
-  is not an error. Wait, then ask again later. A call already waiting on Slack can still
-  take longer.
-- It does not hide a Slack limit. If Slack says wait, the proxy waits, and so does
-  everyone who needs the same Slack method.
+- Reads have a 20-second budget by default, including queue waits and pagination.
+  If Slack is slow, you may get `meta.partial: true` with missing thread details or user
+  IDs in place of names. If the base read cannot finish, you get HTTP 503 with
+  `READ_TIMEOUT`. Wait before retrying.
+- A Slack rate limit delays only that method. The proxy retries a rate-limited read
+  when the wait fits the budget. It never automatically retries writes.
 - Data from the 45-second window can be that old. If you just sent a message and need to
   see it right away, read it with `history` or the thread call, which are not held back.
 
@@ -89,7 +89,7 @@ to know that someone mentioned you. Open the thread only for new mentions.
 
 | What you see | What it means | What to do |
 |---|---|---|
-| `meta.partial: true` | The request hit the 20 second limit. | Use what you got. Ask again in a minute or more. Ask for a smaller `count`. |
+| `meta.partial: true` | Some optional details could not fit the budget. | Use what you got. Ask again in a minute or more. Ask for a smaller `count`. |
 | HTTP 429 or `RATE_LIMIT_EXCEEDED` | Too many requests to the proxy. | Wait 30 seconds or more. |
 | A call that takes many seconds | The proxy is waiting on Slack for that method. | Do not send more of the same call. |
 | `INVALID_API_KEY` (401) | The key was revoked or mistyped. | Ask the owner for a new key. Do not retry. |

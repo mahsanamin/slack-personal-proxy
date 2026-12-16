@@ -1,3 +1,4 @@
+const budget = require('../utils/readBudget');
 function formatSuccessResponse(data, meta = {}) {
   return {
     success: true,
@@ -5,6 +6,7 @@ function formatSuccessResponse(data, meta = {}) {
     meta: {
       timestamp: new Date().toISOString(),
       ...meta,
+      ...(budget.partial() && { partial: true }),
     },
   };
 }

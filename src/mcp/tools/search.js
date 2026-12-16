@@ -21,6 +21,7 @@ function register(server, services, access) {
         const lines = [];
         lines.push(`# Search: "${query}" (${result.total_matches} matches)\n`);
 
+        if (result.partial) lines.push('Partial results. Retry for missing thread details.');
         if (result.results.length === 0) {
           lines.push('No results found.');
           return { content: [{ type: 'text', text: lines.join('\n') }] };

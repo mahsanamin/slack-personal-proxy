@@ -55,7 +55,7 @@ const config = Object.freeze({
   // Slack API throttle (min ms between Slack API calls to avoid 429s)
   slackThrottleMs: parseInt_(process.env.SLACK_THROTTLE_MS, 100),
 
-  // Longest a mention/thread request may run before it returns what it has (partial).
+  // Longest an API read may run before it returns what it has (partial).
   requestBudgetMs: parseInt_(process.env.REQUEST_BUDGET_SECONDS, 20) * 1000,
 
   // Caching
