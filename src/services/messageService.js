@@ -6,6 +6,7 @@ const configStore = require('./configStore');
 class MessageService {
   constructor(slackClient, cacheService, paginationService, whitelistService, persistentCacheService = null) {
     this.slack = slackClient;
+    this.pendingNames = new Map();
     this.cache = cacheService;
     this.pagination = paginationService;
     this.whitelist = whitelistService;
@@ -531,6 +532,17 @@ class MessageService {
     const cached = this.cache.get(cacheKey);
     if (cached) return cached;
 
+    // Parallel replies often have the same author. Share the lookup until the
+    // cache fills so duplicate calls don't block the users.info queue.
+    if (!this.pendingNames.has(userId)) {
+      const lookup = this._fetchUserName(userId, cacheKey)
+        .finally(() => this.pendingNames.delete(userId));
+      this.pendingNames.set(userId, lookup);
+    }
+    return this.pendingNames.get(userId);
+  }
+
+  async _fetchUserName(userId, cacheKey) {
     try {
       const user = await this.slack.getUserInfo(userId);
       const name = user.profile?.display_name || user.name || 'Unknown';
