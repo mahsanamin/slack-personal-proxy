@@ -102,7 +102,7 @@ DASHBOARD_MASTER_KEY=<a long random secret; openssl rand -hex 32 can generate on
 
 # Bind only to this server's Tailscale address.
 BIND_ADDRESS=<SERVER_TAILSCALE_IP>
-ALLOWED_IPS=100.64.0.0/10
+ALLOWED_IPS=<TRUSTED_CLIENT_CIDR>
 HOST_PORT=8282
 
 # Required for any send operation. Allowlists and approvals still apply.
@@ -165,6 +165,12 @@ slackp history D01234567 --count 50
 slackp users
 ```
 
+For `slackp channels`, check `meta.fetched_at` (Unix milliseconds) and `meta.stale`.
+The proxy can serve a saved list for up to 24 hours after its normal cache lifetime
+while Slack refreshes it. The first request after an upgrade may wait for a new
+list because older files lack workspace and user IDs. `meta.incomplete` flags
+partial results, including `meta.truncated` when Slack pagination hits the page cap.
+
 ### Send safely
 
 ```bash
@@ -206,7 +212,7 @@ ones:
 | Variable | Default | Meaning |
 |---|---:|---|
 | `BIND_ADDRESS` | `127.0.0.1` | Use the server's Tailscale IP for tailnet-only access |
-| `ALLOWED_IPS` | localhost | Use `100.64.0.0/10` to accept tailnet clients |
+| `ALLOWED_IPS` | localhost | Set the CIDR for the tailnet clients you trust |
 | `HOST_PORT` | `8282` | Port exposed on the server |
 | `ENABLE_WRITE_OPS` | `false` | Master switch for sending/deleting |
 | `ALLOWED_WRITE_CHANNELS` | empty | Allowed channel IDs; empty means every channel |

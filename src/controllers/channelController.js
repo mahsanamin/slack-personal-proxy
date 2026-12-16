@@ -9,7 +9,14 @@ async function listChannels(req, res, next) {
 
     res.json(formatSuccessResponse(
       { channels: result.channels, total_count: result.total_count },
-      { cached: result.cached, api_calls_made: result.api_calls_made }
+      {
+        cached: result.cached,
+        api_calls_made: result.api_calls_made,
+        fetched_at: result.fetched_at,
+        stale: Boolean(result.stale),
+        truncated: Boolean(result.truncated),
+        incomplete: Boolean(result.truncated || result.incomplete),
+      }
     ));
   } catch (err) {
     next(err);

@@ -3,43 +3,78 @@ const logger = require('../utils/logger');
 const { CACHE_PREFIXES } = require('../utils/constants');
 const { isScoped, canRead } = require('./keyAccess');
 
+const STALE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 class ChannelService {
   constructor(slackClient, cacheService, paginationService, whitelistService, listStore = null, memberStore = null) {
     this.slack = slackClient;
     this.cache = cacheService;
     this.pagination = paginationService;
     this.whitelist = whitelistService;
-    // Optional disk copies of the two lists. Left out in tests.
+    // Optional disk copies of the two lists.
     this.listStore = listStore;
     this.memberStore = memberStore;
-    // The fetch in progress for each list, if any. Callers that arrive meanwhile wait for it.
     this._inflight = { all: null, member: null };
+  }
+
+  // Disk survives restarts. A running crawl also belongs to one WebClient,
+  // since credentials can be replaced between pages.
+  _context() {
+    const { teamId, currentUserId, client, ready } = this.slack;
+    if (!teamId || !currentUserId || ready === false) throw new Error('Slack account unavailable');
+    const account = teamId + ':' + currentUserId;
+    if (this._account !== account || this._client !== client) {
+      this._account = account;
+      this._client = client;
+      this._inflight = { all: null, member: null };
+    }
+    return this._inflight;
+  }
+
+  _checkContext(context) {
+    if (context !== this._context()) throw new Error('Slack account changed during channel lookup');
   }
 
   // The cache holds the full channel list for everyone. Key scope is applied after it
   // is read, so the cache never stores anything per key.
   // refresh: true skips the saved list and asks Slack again.
   async listChannels(access, { refresh = false } = {}) {
+    const context = this._context();
     const data = await this._loadChannelList({ refresh });
+    this._checkContext(context);
     if (!isScoped(access)) return data;
 
     const channels = data.channels.filter((ch) => canRead(access, ch.id));
-    await this._addScopedGroupDms(access, channels);
-    return { ...data, channels, total_count: channels.length };
+    const scoped = { ...data, channels };
+    await this._addScopedGroupDms(access, scoped);
+    this._checkContext(context);
+    return { ...scoped, total_count: channels.length };
   }
 
   // Group DMs are not in the workspace list. When a key was given one, add it from the
   // list of conversations the account is in, so the key can see what it has access to.
-  async _addScopedGroupDms(access, channels) {
+  async _addScopedGroupDms(access, data) {
+    const { channels } = data;
     if (!access || !access.readable) return;
     const found = new Set(channels.map((ch) => ch.id));
     if (![...access.readable].some((id) => !found.has(id))) return;
     try {
-      const members = await this.listMemberChannels();
+      const pending = this.listMemberChannels();
+      if (data.stale && !this._saved(CACHE_PREFIXES.MEMBER_CHANNEL_LIST, this.memberStore)) {
+        // A cold member lookup should not block a usable workspace snapshot.
+        pending.catch(err => logger.warn(`Member lookup failed: ${err.message}`));
+        data.incomplete = true;
+        return;
+      }
+      const members = await pending;
+      data.fetched_at = Math.min(data.fetched_at, members.fetched_at);
+      if (members.stale) data.stale = true;
+      if (members.truncated) data.truncated = true;
       for (const ch of members.channels) {
         if (ch.is_group_dm && canRead(access, ch.id) && !found.has(ch.id)) channels.push(ch);
       }
     } catch (err) {
+      data.incomplete = true;
       logger.warn(`Could not add group DMs to a scoped channel list: ${err.message}`);
     }
   }
@@ -57,17 +92,27 @@ class ChannelService {
     });
   }
 
-  // The saved full workspace list if there is one, however old. Never calls Slack.
+  _saved(cacheKey, store) {
+    const cached = this.cache.get(cacheKey);
+    const entry = cached?.account === this._account ? cached : store && store.read();
+    if (!entry || entry.account !== this._account || !Array.isArray(entry.data?.channels)) return null;
+    const age = Date.now() - entry.fetched_at;
+    const ttl = config.cache.channelListTtl * 1000;
+    if (!Number.isFinite(entry.fetched_at) || age < 0 || age >= ttl + STALE_WINDOW_MS) return null;
+    if (entry !== cached) {
+      this.cache.set(cacheKey, entry, Math.ceil((ttl + STALE_WINDOW_MS - age) / 1000));
+    }
+    return { ...entry.data, fetched_at: entry.fetched_at, cached: true, stale: age >= ttl };
+  }
+
   peekChannelList() {
-    const cached = this.cache.get(CACHE_PREFIXES.CHANNEL_LIST);
-    const saved = cached ? { fetched_at: cached.fetched_at, data: cached } : (this.listStore && this.listStore.read());
-    if (!saved) return null;
-    const fresh = Date.now() - saved.fetched_at < config.cache.channelListTtl * 1000;
-    return { ...saved.data, fetched_at: saved.fetched_at, fresh };
+    this._context();
+    const saved = this._saved(CACHE_PREFIXES.CHANNEL_LIST, this.listStore);
+    return saved && { ...saved, fresh: !saved.stale };
   }
 
   isFullListLoading() {
-    return Boolean(this._inflight.all);
+    return Boolean(this._context().all);
   }
 
   // Builds the full workspace list in the background without making anyone wait.
@@ -94,32 +139,22 @@ class ChannelService {
     });
   }
 
-  // Memory copy, then disk copy, then Slack. One fetch per list at a time, because Slack
-  // limits these methods and parallel fetches only slow each other down. If Slack fails
-  // and an older disk copy exists, that copy is returned and marked stale.
   async _cachedList({ slot, cacheKey, store, refresh, fetchItems, label }) {
-    const ttlMs = config.cache.channelListTtl * 1000;
+    const context = this._context();
+    const saved = !refresh && this._saved(cacheKey, store);
+    if (saved && !saved.stale) return saved;
 
-    if (!refresh) {
-      const cached = this.cache.get(cacheKey);
-      if (cached) return { ...cached, cached: true };
-
-      const saved = store && store.read();
-      if (saved && Date.now() - saved.fetched_at < ttlMs) {
-        const remaining = Math.max(1, Math.round((ttlMs - (Date.now() - saved.fetched_at)) / 1000));
-        this.cache.set(cacheKey, saved.data, remaining);
-        return { ...saved.data, cached: true };
+    if (!context[slot]) {
+      context[slot] = this._fetchList({ context, cacheKey, store, fetchItems, label })
+        .finally(() => { context[slot] = null; });
+      if (saved) {
+        context[slot].catch(err => logger.warn(`Background refresh of ${label} failed: ${err.message}`));
       }
     }
-
-    if (!this._inflight[slot]) {
-      this._inflight[slot] = this._fetchList({ cacheKey, store, ttlMs, fetchItems, label })
-        .finally(() => { this._inflight[slot] = null; });
-    }
-    return this._inflight[slot];
+    return saved || context[slot];
   }
 
-  async _fetchList({ cacheKey, store, ttlMs, fetchItems, label }) {
+  async _fetchList({ context, cacheKey, store, fetchItems, label }) {
     logger.info(`Fetching ${label} (paginated)`);
     try {
       const result = await fetchItems();
@@ -145,15 +180,18 @@ class ChannelService {
         fetched_at: Date.now(),
       };
 
-      this.cache.set(cacheKey, data, Math.round(ttlMs / 1000));
-      if (store) store.write({ fetched_at: data.fetched_at, data });
+      this._checkContext(context);
+      const entry = { account: this._account, fetched_at: data.fetched_at, data };
+      this.cache.set(cacheKey, entry, config.cache.channelListTtl + STALE_WINDOW_MS / 1000);
+      if (store) store.write(entry);
 
       return { ...data, cached: false };
     } catch (err) {
-      const saved = store && store.read();
+      this._checkContext(context);
+      const saved = this._saved(cacheKey, store);
       if (saved) {
         logger.warn(`Refreshing ${label} failed (${err.message}); serving the saved list from ${new Date(saved.fetched_at).toISOString()}`);
-        return { ...saved.data, cached: true, stale: true };
+        return { ...saved, stale: true };
       }
       throw err;
     }

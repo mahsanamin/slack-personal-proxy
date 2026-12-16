@@ -32,7 +32,7 @@ function build({ store = memoryStore(), fetchAllChannels, memberStore = memorySt
     fetchAllChannels: fetchAllChannels || jest.fn(async () => ({ items: ITEMS, api_calls: 1 })),
     fetchMemberChannels: fetchMemberChannels || jest.fn(async () => ({ items: [ITEMS[0]], api_calls: 1 })),
   };
-  const service = new ChannelService({}, new CacheService(), pagination, {}, store, memberStore);
+  const service = new ChannelService({ teamId: 'T1', currentUserId: 'U1' }, new CacheService(), pagination, {}, store, memberStore);
   return { service, pagination, store, memberStore };
 }
 
@@ -61,12 +61,83 @@ describe('ChannelService channel list cache', () => {
     expect(result.channels).toHaveLength(2);
   });
 
-  test('ignores a saved list older than the TTL', async () => {
-    const old = { fetched_at: Date.now() - 43200 * 1000 - 5000, data: { channels: [{ id: 'COLD', name: 'old' }] } };
-    const { service, pagination } = build({ store: memoryStore(old) });
+  const snapshot = () => ({
+    account: 'T1:U1', fetched_at: Date.now() - 13 * 3600 * 1000,
+    data: { channels: ITEMS, total_count: 2, truncated: true },
+  });
+
+  test('20 scoped reads finish before one delayed refresh, while explicit refresh waits', async () => {
+    let release;
+    const fetchAllChannels = jest.fn(() => new Promise(resolve => { release = resolve; }));
+    const old = snapshot();
+    const { service } = build({ store: memoryStore(old), fetchAllChannels });
+    const calls = Array.from({ length: 20 }, (_, i) => service.listChannels({
+      unrestricted: false, readable: new Set([ITEMS[i % 2].id]),
+    }));
+    const explicit = service.listChannels(FULL, { refresh: true });
+    const results = await Promise.all(calls);
+    results.forEach((result, i) => {
+      expect(result).toMatchObject({
+        cached: true, stale: true, fetched_at: old.fetched_at, truncated: true,
+        total_count: 1, channels: [ITEMS[i % 2]],
+      });
+    });
+    expect(fetchAllChannels).toHaveBeenCalledTimes(1);
+    release({ items: [], api_calls: 1 });
+    expect(await explicit).toMatchObject({ cached: false, channels: [], truncated: false });
+    expect(await service.listChannels(FULL)).toMatchObject({ cached: true, channels: [] });
+    expect(fetchAllChannels).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    { fetched_at: Date.now() - 37 * 3600 * 1000 },
+    { fetched_at: Date.now() + 60000 },
+    { account: undefined }, { account: 'T2:U1' }, { account: 'T1:U2' },
+  ])('unusable copy %j cannot be served even after failure', async overrides => {
+    const store = memoryStore({ ...snapshot(), ...overrides });
+    const { service } = build({ store, fetchAllChannels: jest.fn().mockRejectedValue(new Error('limited')) });
+    expect(service.peekChannelList()).toBeNull();
+    await expect(service.listChannels(FULL)).rejects.toThrow('limited');
+  });
+
+  test('failed background refresh retains the original date and permits retry', async () => {
+    const old = snapshot();
+    const fetchAllChannels = jest.fn().mockRejectedValueOnce(new Error('limited'))
+      .mockResolvedValueOnce({ items: ITEMS, api_calls: 1 });
+    const { service, store } = build({ store: memoryStore(old), fetchAllChannels });
     const result = await service.listChannels(FULL);
-    expect(pagination.fetchAllChannels).toHaveBeenCalledTimes(1);
-    expect(result.channels.map((c) => c.id)).toEqual(['C1', 'C2']);
+    expect(result.stale).toBe(true);
+    await service._inflight.all;
+    expect(store.write).not.toHaveBeenCalled();
+    expect(service.peekChannelList().fetched_at).toBe(old.fetched_at);
+    await service.listChannels(FULL, { refresh: true });
+    expect(fetchAllChannels).toHaveBeenCalledTimes(2);
+  });
+
+  test('switching accounts isolates memory, disk and a late crawl', async () => {
+    let release;
+    const fetchAllChannels = jest.fn().mockResolvedValueOnce({ items: ITEMS })
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+      .mockResolvedValueOnce({ items: [] });
+    const { service, store } = build({ fetchAllChannels });
+    await service.listChannels(FULL);
+    const prior = service.listChannels(FULL, { refresh: true });
+    service.slack.currentUserId = 'U2';
+    expect(service.peekChannelList()).toBeNull();
+    expect((await service.listChannels(FULL)).channels).toEqual([]);
+    release({ items: ITEMS });
+    await expect(prior).rejects.toThrow('account changed');
+    expect(store.read().account).toBe('T1:U2');
+    expect(service.peekChannelList().channels).toEqual([]);
+  });
+
+  test('stale group DMs remain scoped and carry the older date and truncation', async () => {
+    const old = snapshot();
+    old.data.channels = ['G1', 'G2'].map(id => ({ id, is_group_dm: true }));
+    const { service } = build({ memberStore: memoryStore(old) });
+    const result = await service.listChannels({ readable: new Set(['C1', 'G1']) });
+    expect(result.channels.map(c => c.id)).toEqual(['C1', 'G1']);
+    expect(result).toMatchObject({ stale: true, truncated: true, fetched_at: old.fetched_at });
   });
 
   test('refresh asks Slack again even when a fresh list is saved', async () => {
@@ -88,7 +159,7 @@ describe('ChannelService channel list cache', () => {
   });
 
   test('a failed refresh serves the older saved list and marks it stale', async () => {
-    const saved = { fetched_at: Date.now() - 1000, data: { channels: [{ id: 'CSAVED', name: 'saved' }] } };
+    const saved = { account: 'T1:U1', fetched_at: Date.now() - 1000, data: { channels: [{ id: 'CSAVED', name: 'saved' }] } };
     const fetchAllChannels = jest.fn(async () => { throw new Error('ratelimited'); });
     const { service } = build({ store: memoryStore(saved), fetchAllChannels });
     const result = await service.listChannels(FULL, { refresh: true });
@@ -110,6 +181,30 @@ describe('ChannelService channel list cache', () => {
     await expect(service.listChannels(FULL)).rejects.toThrow();
     const result = await service.listChannels(FULL);
     expect(result.channels).toHaveLength(2);
+  });
+
+  test('member metadata stays local to the scoped caller sharing a cold crawl', async () => {
+    const old = snapshot();
+    const { service } = build({ memberStore: memoryStore(old) });
+    const [scoped, full] = await Promise.all([
+      service.listChannels({ readable: new Set(['G1']) }),
+      service.listChannels(FULL),
+    ]);
+    expect(scoped.stale).toBe(true);
+    expect(full.stale).toBeFalsy();
+    expect(full.truncated).toBe(false);
+    expect(full.fetched_at).toBeGreaterThan(old.fetched_at);
+  });
+
+  test('a stale workspace list does not wait for a missing member list', async () => {
+    let release;
+    const fetchMemberChannels = jest.fn(() => new Promise(resolve => { release = resolve; }));
+    const { service } = build({ store: memoryStore(snapshot()), fetchMemberChannels });
+    const result = await service.listChannels({ readable: new Set(['C1', 'G1']) });
+    expect(result.channels.map(c => c.id)).toEqual(['C1']);
+    expect(result.incomplete).toBe(true);
+    release({ items: [] });
+    await service._inflight.member;
   });
 
   test('a scoped key still only sees its channels from the saved list', async () => {
@@ -160,9 +255,9 @@ describe('ChannelService channel list cache', () => {
   });
 
   test('peekChannelList never calls Slack and reports whether the saved list is fresh', () => {
-    const fresh = build({ store: memoryStore({ fetched_at: Date.now() - 1000, data: { channels: [{ id: 'CA', name: 'a' }] } }) });
+    const fresh = build({ store: memoryStore({ account: 'T1:U1', fetched_at: Date.now() - 1000, data: { channels: [{ id: 'CA', name: 'a' }] } }) });
     expect(fresh.service.peekChannelList().fresh).toBe(true);
-    const old = build({ store: memoryStore({ fetched_at: Date.now() - 50 * 3600 * 1000, data: { channels: [{ id: 'CA', name: 'a' }] } }) });
+    const old = build({ store: memoryStore({ account: 'T1:U1', fetched_at: Date.now() - 20 * 3600 * 1000, data: { channels: [{ id: 'CA', name: 'a' }] } }) });
     expect(old.service.peekChannelList().fresh).toBe(false);
     expect(build().service.peekChannelList()).toBeNull();
     expect(old.pagination.fetchAllChannels).not.toHaveBeenCalled();
@@ -180,11 +275,11 @@ describe('ChannelService channel list cache', () => {
   });
 
   test('warmChannelList force only rebuilds a list that is over an hour old', async () => {
-    const recent = build({ store: memoryStore({ fetched_at: Date.now() - 60 * 1000, data: { channels: [{ id: 'CA', name: 'a' }] } }) });
+    const recent = build({ store: memoryStore({ account: 'T1:U1', fetched_at: Date.now() - 60 * 1000, data: { channels: [{ id: 'CA', name: 'a' }] } }) });
     recent.service.warmChannelList({ force: true });
     expect(recent.pagination.fetchAllChannels).not.toHaveBeenCalled();
 
-    const aged = build({ store: memoryStore({ fetched_at: Date.now() - 2 * 3600 * 1000, data: { channels: [{ id: 'CA', name: 'a' }] } }) });
+    const aged = build({ store: memoryStore({ account: 'T1:U1', fetched_at: Date.now() - 2 * 3600 * 1000, data: { channels: [{ id: 'CA', name: 'a' }] } }) });
     aged.service.warmChannelList({ force: true });
     await aged.service._inflight.all;
     expect(aged.pagination.fetchAllChannels).toHaveBeenCalledTimes(1);

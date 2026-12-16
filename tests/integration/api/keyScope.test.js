@@ -62,6 +62,7 @@ const SEARCH_MATCHES = [
 
 function buildServices() {
   const slackClient = {
+    teamId: 'T1',
     currentUserId: 'U1',
     searchMessages: jest.fn(async () => ({ messages: SEARCH_MATCHES, total: SEARCH_MATCHES.length })),
     // Pass matches through with thread_ts taken from the permalink (no extra API calls).
@@ -72,7 +73,7 @@ function buildServices() {
     getChannelInfo: jest.fn(async (id) => ({ id, name: id, is_private: false })),
   };
   const cache = { get: () => undefined, set: () => {} };
-  const pagination = { fetchAllChannels: async () => ({ items: ALL_CHANNELS, api_calls: 1 }) };
+  const pagination = { fetchAllChannels: async () => ({ items: ALL_CHANNELS, api_calls: 1, truncated: true }) };
   const whitelistService = { channelIdToName: new Map(), resolveUserTarget: async () => 'U9', userIdToName: new Map() };
   const messageService = {
     getCompleteThread: jest.fn(async (channelId, threadTs) => ({
@@ -190,6 +191,9 @@ describe('per-key channel scope (HTTP)', () => {
       expect(res.status).toBe(200);
       expect(res.body.data.channels.map((c) => c.id)).toEqual([PUBLIC_CHANNEL]);
       expect(res.body.data.total_count).toBe(1);
+      expect(res.body.meta).toMatchObject({
+        fetched_at: expect.any(Number), stale: false, truncated: true, incomplete: true,
+      });
     });
 
     test('legacy key still sees every channel', async () => {

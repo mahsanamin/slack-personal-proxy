@@ -243,17 +243,19 @@ function channelsHandler(refresh) {
   return async (req, res, next) => {
     try {
       const svc = req.services.channelService;
-      const full = svc.peekChannelList();
+      const client = req.services.slackClient?.client;
 
       let members = null;
       try {
         members = await svc.listMemberChannels({ refresh });
       } catch (err) {
         // Slack failed. A saved full list can still fill the picker.
-        if (!full) throw err;
+        if (!svc.peekChannelList()) throw err;
         logger.warn(`Member channel list failed (${err.message}); using the saved full list`);
       }
 
+      if (client !== req.services.slackClient?.client) throw new Error('Slack account changed during channel lookup');
+      const full = svc.peekChannelList();
       svc.warmChannelList({ force: refresh });
 
       const byId = new Map();
@@ -277,9 +279,9 @@ function channelsHandler(refresh) {
 
       res.json(formatSuccessResponse({
         channels,
-        truncated: Boolean(full && full.truncated),
-        fetched_at: (members || full).fetched_at || null,
-        stale: Boolean((members && members.stale) || (!members && full)),
+        truncated: Boolean(full?.truncated || members?.truncated),
+        fetched_at: members && full ? Math.min(members.fetched_at, full.fetched_at) : (members || full).fetched_at,
+        stale: Boolean(members?.stale || full?.stale || !members),
         full_ready: Boolean(full && full.fresh),
         full_loading: svc.isFullListLoading(),
       }));
