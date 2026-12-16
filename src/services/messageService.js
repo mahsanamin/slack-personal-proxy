@@ -1,3 +1,4 @@
+const cacheUserName = require('./userName');
 const budget = require('../utils/readBudget');
 const config = require('../config');
 const logger = require('../utils/logger');
@@ -623,16 +624,14 @@ class MessageService {
     const key = `${generation}:${userId}`;
     return budget.optional(() => {
       this.cache.recordRead?.(cacheKey, this.pendingNames.has(key) ? 'shared_loads' : 'misses');
-      return budget.shared(this.pendingNames, key, () => this._fetchUserName(userId, cacheKey, generation));
+      return budget.shared(this.pendingNames, key, () => this._fetchUserName(userId, generation));
     }, userId);
   }
 
-  async _fetchUserName(userId, cacheKey, generation) {
+  async _fetchUserName(userId, generation) {
     try {
       const user = await this.slack.getUserInfo(userId);
-      const name = user.profile?.display_name || user.name || 'Unknown';
-      if (generation === this.cache.generation) this.cache.set(cacheKey, name, config.cache.userTtl);
-      return name;
+      return cacheUserName(this.cache, userId, user, generation);
     } catch (err) {
       if (err.code === 'READ_TIMEOUT') throw err;
       logger.error(`Failed to get user ${userId}: ${err.message}`);

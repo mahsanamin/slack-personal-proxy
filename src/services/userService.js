@@ -1,3 +1,4 @@
+const cacheUserName = require('./userName');
 const config = require('../config');
 const logger = require('../utils/logger');
 const { CACHE_PREFIXES } = require('../utils/constants');
@@ -17,6 +18,7 @@ class UserService {
       return { ...cached, cached: true };
     }
 
+    const generation = this.cache.generation;
     logger.info('Fetching all users (paginated)');
     const result = await this.pagination.fetchAllUsers(this.slack);
 
@@ -56,7 +58,10 @@ class UserService {
       api_calls_made: result.api_calls,
     };
 
-    this.cache.set(cacheKey, data, config.cache.userTtl);
+    if (generation === this.cache.generation) {
+      this.cache.set(cacheKey, data, config.cache.userTtl);
+      for (const user of mapped) cacheUserName(this.cache, user.id, user);
+    }
 
     return { ...data, cached: false };
   }
@@ -69,6 +74,7 @@ class UserService {
       return { ...cached, cached: true };
     }
 
+    const generation = this.cache.generation;
     logger.info(`Fetching profile for user ${userId}`);
     const user = await this.slack.getUserInfo(userId);
 
@@ -92,7 +98,10 @@ class UserService {
       is_owner: user.is_owner || false,
     };
 
-    this.cache.set(cacheKey, data, config.cache.userTtl);
+    if (generation === this.cache.generation) {
+      this.cache.set(cacheKey, data, config.cache.userTtl);
+      cacheUserName(this.cache, userId, data);
+    }
 
     return { ...data, cached: false };
   }
@@ -104,6 +113,7 @@ class UserService {
       return { ...cached, cached: true };
     }
 
+    const generation = this.cache.generation;
     logger.info(`Looking up user by email: ${email}`);
     const user = await this.slack.lookupUserByEmail(email);
     const dmChannel = await this.slack.openDmChannel(user.id);
@@ -126,7 +136,10 @@ class UserService {
       tz: user.tz || '',
     };
 
-    this.cache.set(cacheKey, data, config.cache.userTtl);
+    if (generation === this.cache.generation) {
+      this.cache.set(cacheKey, data, config.cache.userTtl);
+      cacheUserName(this.cache, data.id, data);
+    }
 
     return { ...data, cached: false };
   }

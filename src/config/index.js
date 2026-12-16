@@ -65,6 +65,8 @@ const config = Object.freeze({
     // The full workspace channel list changes rarely and is costly to rebuild: 12 hours.
     channelListTtl: parseInt_(process.env.CHANNEL_LIST_TTL_SECONDS, 43200),
     userTtl: parseInt_(process.env.USER_CACHE_TTL_SECONDS, 300),
+    // NodeCache treats zero as unlimited. Keep name-only entries bounded.
+    userNameTtl: Math.min(3600, Math.max(1, parseInt_(process.env.USER_NAME_CACHE_TTL_SECONDS, 900))),
     threadTtl: parseInt_(process.env.THREAD_CACHE_TTL_SECONDS, 120),
     healthTtl: parseInt_(process.env.HEALTH_CACHE_TTL_SECONDS, 30),
     // How long mention/thread/activity answers are reused for the same question.

@@ -128,3 +128,17 @@ test('a pending Slack read cannot finish after a same-account reload', async () 
   finish({ channel: { id: 'C1', name: 'old' } });
   await expect(pending).rejects.toThrow('account changed');
 });
+
+test('switching accounts discards names populated by profile reads', async () => {
+  const accounts = new AccountServices();
+  await accounts.connect(first);
+  const old = accounts.current;
+  old.slackClient.getUserInfo = async id => ({ id, name: 'old' });
+  await old.userService.getUserProfile('U3');
+  await accounts.connect(() => ({ teamId: 'T2', currentUserId: 'U2' }));
+  const next = accounts.current;
+  next.slackClient.getUserInfo = async id => ({ id, name: 'new' });
+  expect(await next.messageService.getUserName('U3')).toBe('new');
+  expect(old.cacheService.getStats().keys).toBe(0);
+  next.cacheService.close();
+});
