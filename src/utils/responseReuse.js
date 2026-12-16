@@ -27,6 +27,7 @@ async function reuse(cache, parts, ttlSeconds, compute) {
   if (ttlSeconds > 0) {
     const hit = cache.get(key);
     if (hit) {
+      cache.recordRead?.(key, 'hits', hit.at);
       return { value: hit.value, reused: true, ageSeconds: Math.round((Date.now() - hit.at) / 1000) };
     }
   }
@@ -34,6 +35,7 @@ async function reuse(cache, parts, ttlSeconds, compute) {
   if (!pendingByCache.has(cache)) pendingByCache.set(cache, new Map());
   const inflight = pendingByCache.get(cache);
   const reused = inflight.has(key);
+  cache.recordRead?.(key, reused ? 'shared_loads' : 'misses');
   const value = await budget.shared(inflight, key, async () => {
     const result = await compute();
     budget.check();

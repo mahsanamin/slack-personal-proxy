@@ -487,6 +487,7 @@ async function summary(req, res, next) {
       const entry = (!fresh && cacheService) ? cacheService.get(cacheKey) : undefined;
 
       if (entry && entry.data !== undefined) {
+        cacheService.recordRead?.(cacheKey, 'hits', entry.at);
         out[key] = entry.data;
         // Refresh in the background if the cache has gone soft-stale.
         if (Date.now() - entry.at > SUMMARY_SOFT_MS && !summaryRefreshing.has(cacheKey)) {
@@ -500,6 +501,7 @@ async function summary(req, res, next) {
       }
 
       // Cold (or forced fresh): compute now and cache.
+      cacheService?.recordRead?.(cacheKey, 'misses');
       try {
         const data = await computers[key]();
         out[key] = data;

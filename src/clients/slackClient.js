@@ -1,3 +1,4 @@
+const ReadMetrics = require('../utils/readMetrics');
 const budget = require('../utils/readBudget');
 const { WebClient } = require('@slack/web-api');
 const config = require('../config');
@@ -16,6 +17,7 @@ class SlackClient {
     this.ready = false;
     // One queue per Slack method. Slack rate limits each method on its own, so a wait on
     // conversations.replies must not hold up search.messages or anything else.
+    this.metrics = new ReadMetrics();
     this._queues = new Map();
     this._throttleMs = config.slackThrottleMs || 100;
   }
@@ -33,6 +35,7 @@ class SlackClient {
       q = { tail: Promise.resolve(), next: 0 };
       this._queues.set(method, q);
     }
+    let queuedAt = performance.now();
     const request = q.tail.then(async () => {
       for (let attempt = 0; ; attempt++) {
         if (!write) budget.check();
@@ -45,6 +48,7 @@ class SlackClient {
         if (!write) budget.check();
         checkAccount();
         q.next = performance.now() + this._throttleMs;
+        this.metrics.dispatch(method, performance.now() - queuedAt);
         noteSlackCall(method);
         try {
           const result = await fn();
@@ -52,6 +56,7 @@ class SlackClient {
           return result;
         } catch (err) {
           if (err.code !== 'slack_webapi_rate_limited_error') throw err;
+          queuedAt = performance.now();
           q.next = Math.max(q.next, performance.now() + err.retryAfter * 1000);
           if (write) throw err;
           if (attempt >= 3 || q.next >= budget.deadline()) throw budget.timeout();
@@ -158,6 +163,7 @@ class SlackClient {
   }
 
   async getConversationHistory(channelId, limit = 100, cursor = null, oldest = null, latest = null, inclusive = false) {
+    const started = performance.now();
     return this._throttle(async () => {
       const params = { channel: channelId, limit };
       if (cursor) params.cursor = cursor;
@@ -166,6 +172,7 @@ class SlackClient {
       if (inclusive) params.inclusive = true;
 
       const result = await this.client.conversations.history(params);
+      this.metrics.historyPage(params, started);
       return {
         messages: result.messages || [],
         has_more: result.has_more || false,

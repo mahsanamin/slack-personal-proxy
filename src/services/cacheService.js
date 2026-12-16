@@ -1,9 +1,12 @@
+const ReadMetrics = require('../utils/readMetrics');
 const NodeCache = require('node-cache');
 const config = require('../config');
 const logger = require('../utils/logger');
 
 class CacheService {
-  constructor() {
+  constructor(metrics = new ReadMetrics()) {
+    this.metrics = metrics;
+    this.storedAt = new Map();
     this.generation = 0;
     this.enabled = config.enableCaching;
     this.cache = new NodeCache({
@@ -12,9 +15,20 @@ class CacheService {
       checkperiod: 60,
     });
 
+    this.cache.on('set', key => this.storedAt.set(key, Date.now()));
+    // NodeCache also emits del on expiry. Count each removal once.
+    this.cache.on('del', key => {
+      this.storedAt.delete(key);
+      this.metrics.cacheEvent(key, 'evictions');
+    });
+
     if (!this.enabled) {
       logger.info('Caching is disabled');
     }
+  }
+
+  recordRead(key, outcome, storedAt = this.storedAt.get(key)) {
+    this.metrics.cacheEvent(key, outcome, storedAt);
   }
 
   get(key) {
@@ -38,6 +52,8 @@ class CacheService {
 
   flush() {
     this.generation++;
+    for (const key of this.storedAt.keys()) this.metrics.cacheEvent(key, 'evictions');
+    this.storedAt.clear();
     this.cache.flushAll();
   }
 
@@ -48,7 +64,7 @@ class CacheService {
   }
 
   getStats() {
-    return this.cache.getStats();
+    return { ...this.cache.getStats(), by_method: this.metrics.snapshot() };
   }
 
   has(key) {

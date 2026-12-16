@@ -349,12 +349,14 @@ class MessageService {
     if (cached?.parent && (!historyParent ||
         (historyParent.reply_count === cached.parent.reply_count &&
          historyParent.latest_reply === cached.parent.latest_reply))) {
+      this.cache.recordRead?.(cacheKey, 'hits');
       return { ...cached, cached: true, api_calls_made: 0 };
     }
 
     const generation = this.cache.generation;
     const key = `${generation}:${cacheKey}`;
     const reused = this.pendingThreads.has(key);
+    this.cache.recordRead?.(cacheKey, reused ? 'shared_loads' : 'misses');
     const data = await budget.shared(this.pendingThreads, key, () =>
       this._trackRead(channelId, threadTs, read => this._loadThread(channelId, threadTs, cacheKey, read)));
     return reused ? { ...structuredClone(data), api_calls_made: 0 } : data;
@@ -404,6 +406,7 @@ class MessageService {
 
     if (cacheKey) {
       const cached = this.cache.get(cacheKey);
+      this.cache.recordRead?.(cacheKey, cached ? 'hits' : 'misses');
       if (cached) {
         logger.info(`Using cached thread replies ${threadTs}`);
         return { ...cached, cached: true };
@@ -609,14 +612,19 @@ class MessageService {
 
     const cacheKey = CACHE_PREFIXES.USER_NAME + userId;
     const cached = this.cache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      this.cache.recordRead?.(cacheKey, 'hits');
+      return cached;
+    }
 
     // Parallel replies often have the same author. Share the lookup until the
     // cache fills so duplicate calls don't block the users.info queue.
     const generation = this.cache.generation;
     const key = `${generation}:${userId}`;
-    return budget.optional(() => budget.shared(this.pendingNames, key,
-      () => this._fetchUserName(userId, cacheKey, generation)), userId);
+    return budget.optional(() => {
+      this.cache.recordRead?.(cacheKey, this.pendingNames.has(key) ? 'shared_loads' : 'misses');
+      return budget.shared(this.pendingNames, key, () => this._fetchUserName(userId, cacheKey, generation));
+    }, userId);
   }
 
   async _fetchUserName(userId, cacheKey, generation) {

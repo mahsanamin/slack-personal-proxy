@@ -68,6 +68,28 @@ Before polling anything, read the [consumer guide](../src/guide/consumer-guide.m
 | GET | `/api/admin/whitelist-status` | Current whitelist configuration |
 | GET | `/api/admin/cache-stats` | Memory and persistent cache statistics |
 
+The cache stats response includes `memory_cache.by_method` for the current Slack
+connection. Counters survive a cache flush and reset on reconnect or restart.
+The original NodeCache counters still count raw lookups, including internal scans.
+
+- `hits` counts served results, including saved directory snapshots. `misses` counts
+  loads started, including forced reads. `shared_loads` counts readers joining
+  a pending load. A stale hit can also start a background refresh.
+- `hit_age_ms_total` divided by hits gives mean age. `hit_age_ms_max` is the oldest
+  hit. `evictions` includes expiry, explicit deletion and flush.
+- `queued_calls` counts dispatched attempts including retries. Divide
+  `queue_wait_ms_total` by that count for mean wait. `queue_wait_ms_max` includes
+  time behind earlier calls and throttle delays, excluding the attempt itself.
+
+Activity, mentions and dashboard summaries count under `search.messages`.
+A hit can avoid several pages or enrichment calls, so these counts measure
+logical reads. Persistent message sync still contacts Slack and has separate stats.
+
+For `conversations.history`, compare `repeat_pages` with successful `history_pages`.
+This estimates potential reuse for identical page parameters within five seconds
+of completion, tracking at most 256 digests per connection. It excludes single-message
+lookups. History always goes upstream so new messages and edits stay visible.
+
 ## Auth
 
 | Method | Path | Description |

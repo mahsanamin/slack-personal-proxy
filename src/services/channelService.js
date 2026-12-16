@@ -146,6 +146,8 @@ class ChannelService {
   async _cachedList({ slot, cacheKey, store, refresh, fetchItems, label }) {
     const context = this._context();
     const saved = !refresh && this._saved(cacheKey, store);
+    if (saved) this.cache.recordRead?.(cacheKey, 'hits', saved.fetched_at);
+    else this.cache.recordRead?.(cacheKey, context.loads.has(slot) ? 'shared_loads' : 'misses');
     if (saved && !saved.stale) return saved;
 
     const read = () => budget.shared(context.loads, slot,
@@ -205,6 +207,7 @@ class ChannelService {
   async getChannelInfo(channelId) {
     const cacheKey = CACHE_PREFIXES.CHANNEL_INFO + channelId;
     const cached = this.cache.get(cacheKey);
+    this.cache.recordRead?.(cacheKey, cached ? 'hits' : 'misses');
     if (cached) {
       return { ...cached, cached: true };
     }

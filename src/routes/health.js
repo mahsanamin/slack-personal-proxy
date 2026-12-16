@@ -10,6 +10,7 @@ router.get('/live', (_req, res) => {
 
 async function checkSlack({ cacheService, slackClient }) {
   const cached = cacheService.get(CACHE_PREFIXES.HEALTH);
+  cacheService.recordRead?.(CACHE_PREFIXES.HEALTH, cached ? 'hits' : 'misses');
   if (cached) return cached;
 
   let auth;

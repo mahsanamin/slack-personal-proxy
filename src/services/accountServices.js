@@ -62,7 +62,7 @@ class AccountServices {
   }
 
   _build(slackClient, directory = null, persistentCacheService = null) {
-    const cacheService = new CacheService();
+    const cacheService = new CacheService(slackClient.metrics);
     const paginationService = new PaginationService();
     const whitelistService = new WhitelistService(slackClient, paginationService);
     // Build higher-level services

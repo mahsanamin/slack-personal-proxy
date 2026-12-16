@@ -12,6 +12,7 @@ class UserService {
   async listUsers(includeDeleted = false, includeBots = false) {
     const cacheKey = `${CACHE_PREFIXES.USER_LIST}:${includeDeleted}:${includeBots}`;
     const cached = this.cache.get(cacheKey);
+    this.cache.recordRead?.(cacheKey, cached ? 'hits' : 'misses');
     if (cached) {
       return { ...cached, cached: true };
     }
@@ -63,6 +64,7 @@ class UserService {
   async getUserProfile(userId) {
     const cacheKey = CACHE_PREFIXES.USER_PROFILE + userId;
     const cached = this.cache.get(cacheKey);
+    this.cache.recordRead?.(cacheKey, cached ? 'hits' : 'misses');
     if (cached) {
       return { ...cached, cached: true };
     }
@@ -97,6 +99,7 @@ class UserService {
   async getUserByEmail(email) {
     const cacheKey = CACHE_PREFIXES.USER_BY_EMAIL + email;
     const cached = this.cache.get(cacheKey);
+    this.cache.recordRead?.(cacheKey, cached ? 'hits' : 'misses');
     if (cached) {
       return { ...cached, cached: true };
     }
