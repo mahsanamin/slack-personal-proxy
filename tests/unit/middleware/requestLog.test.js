@@ -51,3 +51,17 @@ describe('requestLog', () => {
     expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 });
+
+test('disconnects are logged once and a normal close never creates an extra event', () => {
+  logger.warn.mockClear();
+  logger.info.mockClear();
+  for (const finished of [false, true]) {
+    const res = Object.assign(new EventEmitter(), { locals: {}, statusCode: 200 });
+    requestLog({ method: 'GET', baseUrl: '/api', path: '/test' }, res, () => {});
+    if (finished) res.emit('finish');
+    res.emit('close');
+  }
+  expect(logger.warn).toHaveBeenCalledTimes(1);
+  expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('aborted'));
+  expect(logger.info).toHaveBeenCalledTimes(1);
+});

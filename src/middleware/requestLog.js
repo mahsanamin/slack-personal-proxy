@@ -18,7 +18,10 @@ function requestLog(req, res, next) {
   runWithContext(() => {
     const ctx = currentContext();
 
-    res.on('finish', () => {
+    let logged = false;
+    function logRequest(aborted) {
+      if (logged) return;
+      logged = true;
       const ms = Date.now() - started;
       const label = req.apiKey ? (req.apiKey.label || req.apiKey.id || 'key') : 'none';
       const keys = Object.keys(req.query || {});
@@ -26,15 +29,17 @@ function requestLog(req, res, next) {
       const note = res.locals.requestNote || {};
       const methods = Object.entries(ctx.byMethod).map(([m, n]) => `${m}:${n}`).join(',');
 
-      const line = `req ${req.method} ${req.baseUrl}${req.path} ${res.statusCode} ${ms}ms` +
+      const line = `req ${req.method} ${req.baseUrl}${req.path} ${aborted ? 'aborted' : res.statusCode} ${ms}ms` +
         ` key="${label}" ip=${req.ip} slack_calls=${ctx.slackCalls}${methods ? ` (${methods})` : ''}` +
         `${count}${keys.length ? ` params=${keys.join('+')}` : ''}` +
         `${note.reused ? ' reused=true' : ''}${note.partial ? ' partial=true' : ''}`;
 
-      if (ms >= SLOW_MS || res.statusCode >= 500) logger.warn(line);
+      if (aborted || ms >= SLOW_MS || res.statusCode >= 500) logger.warn(line);
       else logger.info(line);
-    });
+    }
 
+    res.once('finish', () => logRequest(false));
+    res.once('close', () => logRequest(!res.writableFinished));
     next();
   });
 }

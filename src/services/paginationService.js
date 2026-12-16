@@ -71,7 +71,9 @@ class PaginationService {
     const result = await this.fetchAll(apiFn, maxCalls);
 
     // Slack includes the parent as the first message in replies - remove it
-    if (result.items.length > 0 && result.items[0].ts === threadTs) {
+    // A permalink can identify a reply while Slack returns its parent first.
+    if (result.items.length > 0) {
+      result.parent = result.items[0];
       result.items = result.items.slice(1);
       result.total_count = result.items.length;
     }

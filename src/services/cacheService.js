@@ -4,6 +4,7 @@ const logger = require('../utils/logger');
 
 class CacheService {
   constructor() {
+    this.generation = 0;
     this.enabled = config.enableCaching;
     this.cache = new NodeCache({
       useClones: true,
@@ -32,6 +33,7 @@ class CacheService {
   }
 
   flush() {
+    this.generation++;
     this.cache.flushAll();
   }
 

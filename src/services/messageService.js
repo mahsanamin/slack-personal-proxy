@@ -7,6 +7,7 @@ class MessageService {
   constructor(slackClient, cacheService, paginationService, whitelistService, persistentCacheService = null) {
     this.slack = slackClient;
     this.pendingNames = new Map();
+    this.pendingThreads = new Map();
     this.cache = cacheService;
     this.pagination = paginationService;
     this.whitelist = whitelistService;
@@ -175,33 +176,8 @@ class MessageService {
         const userName = await this.getUserName(msg.user);
 
         if (msg.reply_count && msg.reply_count > 0) {
-          const cacheKey = CACHE_PREFIXES.THREAD + `${channelId}:${msg.ts}`;
-          let threadData = this.cache.get(cacheKey);
-
-          if (!threadData) {
-            logger.info(`Fetching thread ${msg.ts} with ${msg.reply_count} replies`);
-
-            const result = await this.pagination.fetchAllReplies(
-              this.slack, channelId, msg.ts, 10
-            );
-
-            // Enrich replies with usernames
-            const enrichedReplies = await Promise.all(
-              result.items.map(async (reply) => ({
-                ...reply,
-                user_name: await this.getUserName(reply.user),
-              }))
-            );
-
-            threadData = {
-              replies: enrichedReplies,
-              truncated: result.truncated,
-              api_calls: result.api_calls,
-            };
-
-            totalApiCalls += result.api_calls;
-            this.cache.set(cacheKey, threadData, config.cache.threadTtl);
-          }
+          const threadData = await this._getCompleteThreadFromApi(channelId, msg.ts, msg);
+          totalApiCalls += threadData.api_calls_made;
 
           threadsFetched++;
           totalThreadReplies += threadData.replies.length;
@@ -272,29 +248,35 @@ class MessageService {
     };
   }
 
-  async _getCompleteThreadFromApi(channelId, threadTs) {
+  async _getCompleteThreadFromApi(channelId, threadTs, historyParent = null) {
     const cacheKey = CACHE_PREFIXES.THREAD + `${channelId}:${threadTs}`;
     const cached = this.cache.get(cacheKey);
-
-    if (cached && cached.parent) {
-      logger.info(`Using cached complete thread ${threadTs}`);
-      return { ...cached, cached: true };
+    // Fresh channel history can reveal new or deleted replies before the TTL expires.
+    if (cached?.parent && (!historyParent ||
+        (historyParent.reply_count === cached.parent.reply_count &&
+         historyParent.latest_reply === cached.parent.latest_reply))) {
+      return { ...cached, cached: true, api_calls_made: 0 };
     }
 
+    const generation = this.cache.generation;
+    const key = `${generation}:${cacheKey}`;
+    const pending = this.pendingThreads.get(key);
+    if (pending) {
+      const data = await pending;
+      return { ...structuredClone(data), api_calls_made: 0 };
+    }
+    const load = this._loadThread(channelId, threadTs, cacheKey, generation)
+      .finally(() => this.pendingThreads.delete(key));
+    this.pendingThreads.set(key, load);
+    return load;
+  }
+
+  async _loadThread(channelId, threadTs, cacheKey, generation) {
     logger.info(`Fetching complete thread ${threadTs}`);
-
-    // Fetch the parent + first batch to get parent message
-    const firstBatch = await this.slack.getThreadReplies(channelId, threadTs, 1);
-    if (!firstBatch.messages || firstBatch.messages.length === 0) {
-      const { ERROR_CODES } = require('../utils/constants');
-      throw ERROR_CODES.THREAD_NOT_FOUND;
-    }
-    const parent = firstBatch.messages[0];
-
-    // Fetch all replies (paginated)
-    const result = await this.pagination.fetchAllReplies(
-      this.slack, channelId, threadTs, 10
-    );
+    // The first replies page already contains the parent.
+    const result = await this.pagination.fetchAllReplies(this.slack, channelId, threadTs, 10);
+    const parent = result.parent;
+    if (!parent) throw ERROR_CODES.THREAD_NOT_FOUND;
 
     // Enrich with usernames
     const enrichedReplies = await Promise.all(
@@ -313,10 +295,12 @@ class MessageService {
       reply_count: enrichedReplies.length,
       participants: [...new Set([parent.user, ...enrichedReplies.map(r => r.user)].filter(Boolean))],
       truncated: result.truncated,
-      api_calls_made: result.api_calls + 1,
+      api_calls_made: result.api_calls,
     };
 
-    this.cache.set(cacheKey, threadData, config.cache.threadTtl);
+    if (generation === this.cache.generation) {
+      this.cache.set(cacheKey, threadData, config.cache.threadTtl);
+    }
 
     return { ...threadData, cached: false };
   }
@@ -534,19 +518,21 @@ class MessageService {
 
     // Parallel replies often have the same author. Share the lookup until the
     // cache fills so duplicate calls don't block the users.info queue.
-    if (!this.pendingNames.has(userId)) {
-      const lookup = this._fetchUserName(userId, cacheKey)
-        .finally(() => this.pendingNames.delete(userId));
-      this.pendingNames.set(userId, lookup);
+    const generation = this.cache.generation;
+    const key = `${generation}:${userId}`;
+    if (!this.pendingNames.has(key)) {
+      const lookup = this._fetchUserName(userId, cacheKey, generation)
+        .finally(() => this.pendingNames.delete(key));
+      this.pendingNames.set(key, lookup);
     }
-    return this.pendingNames.get(userId);
+    return this.pendingNames.get(key);
   }
 
-  async _fetchUserName(userId, cacheKey) {
+  async _fetchUserName(userId, cacheKey, generation) {
     try {
       const user = await this.slack.getUserInfo(userId);
       const name = user.profile?.display_name || user.name || 'Unknown';
-      this.cache.set(cacheKey, name, config.cache.userTtl);
+      if (generation === this.cache.generation) this.cache.set(cacheKey, name, config.cache.userTtl);
       return name;
     } catch (err) {
       logger.error(`Failed to get user ${userId}: ${err.message}`);
