@@ -37,6 +37,12 @@ class CacheService {
     this.cache.flushAll();
   }
 
+  close() {
+    this.enabled = false;
+    this.flush();
+    this.cache.close();
+  }
+
   getStats() {
     return this.cache.getStats();
   }

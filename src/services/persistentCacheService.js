@@ -1,11 +1,10 @@
 const fs = require('fs');
 const path = require('path');
-const config = require('../config');
 const logger = require('../utils/logger');
 
 class PersistentCacheService {
-  constructor() {
-    this.dataDir = path.resolve(config.persistentCache.dataDir);
+  constructor(directory) {
+    this.dataDir = path.resolve(directory);
     this.channelsDir = path.join(this.dataDir, 'channels');
     this.threadsDir = path.join(this.dataDir, 'threads');
   }
@@ -16,14 +15,24 @@ class PersistentCacheService {
     logger.info(`Persistent cache initialized at ${this.dataDir}`);
   }
 
+  close() {
+    this.closed = true;
+  }
+
+  _component(value) {
+    if (this.closed) throw new Error('Slack account changed during cache lookup');
+    if (!/^[A-Za-z0-9_-]+(?:\.[0-9]+)?$/.test(value)) throw new Error('Invalid cache identifier');
+    return value;
+  }
+
   // --- Channel messages ---
 
   _channelPath(channelId) {
-    return path.join(this.channelsDir, `${channelId}.jsonl`);
+    return path.join(this.channelsDir, `${this._component(channelId)}.jsonl`);
   }
 
   _channelMetaPath(channelId) {
-    return path.join(this.channelsDir, `${channelId}.meta.json`);
+    return path.join(this.channelsDir, `${this._component(channelId)}.meta.json`);
   }
 
   readMeta(channelId) {
@@ -74,15 +83,15 @@ class PersistentCacheService {
   // --- Thread replies ---
 
   _threadDir(channelId) {
-    return path.join(this.threadsDir, channelId);
+    return path.join(this.threadsDir, this._component(channelId));
   }
 
   _threadPath(channelId, threadTs) {
-    return path.join(this._threadDir(channelId), `${threadTs}.jsonl`);
+    return path.join(this._threadDir(channelId), `${this._component(threadTs)}.jsonl`);
   }
 
   _threadMetaPath(channelId, threadTs) {
-    return path.join(this._threadDir(channelId), `${threadTs}.meta.json`);
+    return path.join(this._threadDir(channelId), `${this._component(threadTs)}.meta.json`);
   }
 
   readThreadMeta(channelId, threadTs) {

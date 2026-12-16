@@ -24,6 +24,10 @@ class SlackClient {
   // to the method and only retry a read if the wait fits its remaining time.
   _throttle(fn, method = 'default') {
     const write = ['chat.postMessage', 'chat.delete', 'conversations.open'].includes(method);
+    const client = this.client;
+    const checkAccount = () => {
+      if (client !== this.client) throw new Error('Slack account changed during request');
+    };
     let q = this._queues.get(method);
     if (!q) {
       q = { tail: Promise.resolve(), next: 0 };
@@ -39,10 +43,13 @@ class SlackClient {
           await (write ? pause : budget.wait(pause));
         }
         if (!write) budget.check();
+        checkAccount();
         q.next = performance.now() + this._throttleMs;
         noteSlackCall(method);
         try {
-          return await fn();
+          const result = await fn();
+          if (!write) checkAccount();
+          return result;
         } catch (err) {
           if (err.code !== 'slack_webapi_rate_limited_error') throw err;
           q.next = Math.max(q.next, performance.now() + err.retryAfter * 1000);

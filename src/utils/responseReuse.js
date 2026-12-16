@@ -13,13 +13,15 @@ const crypto = require('crypto');
  * A result marked partial (the time limit cut it short) is shared with the callers
  * already waiting, but is not kept, so the next poll gets a chance to finish it.
  */
-const inflight = new Map();
+const pendingByCache = new WeakMap();
 
 function makeKey(parts) {
   return crypto.createHash('sha1').update(JSON.stringify(parts)).digest('hex');
 }
 
 async function reuse(cache, parts, ttlSeconds, compute) {
+  if (!cache) return { value: await compute(), reused: false, ageSeconds: 0 };
+  const generation = cache.generation;
   const key = 'reuse:' + makeKey(parts);
 
   if (ttlSeconds > 0) {
@@ -29,10 +31,13 @@ async function reuse(cache, parts, ttlSeconds, compute) {
     }
   }
 
+  if (!pendingByCache.has(cache)) pendingByCache.set(cache, new Map());
+  const inflight = pendingByCache.get(cache);
   const reused = inflight.has(key);
   const value = await budget.shared(inflight, key, async () => {
     const result = await compute();
     budget.check();
+    if (generation !== cache.generation) throw new Error('Slack cache invalidated during lookup');
     if (ttlSeconds > 0 && !result?.partial && !budget.partial()) {
       cache.set(key, { value: result, at: Date.now() }, ttlSeconds);
     }

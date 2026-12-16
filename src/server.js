@@ -22,18 +22,7 @@ const apiRoutes = require('./routes');
 const dashboardRoutes = require('./routes/dashboard');
 const configStore = require('./services/configStore');
 
-const SlackClient = require('./clients/slackClient');
-const CacheService = require('./services/cacheService');
-const PaginationService = require('./services/paginationService');
-const WhitelistService = require('./services/whitelistService');
-const ChannelService = require('./services/channelService');
-const ChannelListStore = require('./services/channelListStore');
-const MessageService = require('./services/messageService');
-const UserService = require('./services/userService');
-const SearchService = require('./services/searchService');
-const MentionService = require('./services/mentionService');
-const ActivityService = require('./services/activityService');
-const PersistentCacheService = require('./services/persistentCacheService');
+const AccountServices = require('./services/accountServices');
 
 const app = express();
 
@@ -80,11 +69,11 @@ app.use(express.json());
 app.use(rateLimiter);
 
 // Service instances (populated during init)
-let services = null;
+const accounts = new AccountServices();
 
 // Attach services to request
 app.use((req, res, next) => {
-  req.services = services;
+  req.services = accounts.current;
   next();
 });
 
@@ -153,7 +142,7 @@ app.use('/api', authMiddleware, apiRoutes);
 if (config.enableMcp) {
   const { mountMcp } = require('./mcp');
   app.use('/mcp', authMiddleware);
-  mountMcp(app, () => services);
+  mountMcp(app, () => accounts.current);
 }
 
 // 404 handler
@@ -170,12 +159,6 @@ app.use(errorHandler);
 async function start() {
   try {
     logger.info('Starting slack-personal-proxy...');
-
-    // Create service instances
-    const slackClient = new SlackClient();
-    const cacheService = new CacheService();
-    const paginationService = new PaginationService();
-    const whitelistService = new WhitelistService(slackClient, paginationService);
 
     // Load the dashboard-managed state store (API keys, DM allowlist, encrypted secrets)
     await configStore.init();
@@ -199,9 +182,7 @@ async function start() {
     );
     if (startupCreds || envCredsPresent) {
       try {
-        await slackClient.initialize(startupCreds || undefined);
-        await whitelistService.initialize();
-        await whitelistService.reload(configStore.dmAllowlistEntries());
+        await accounts.connect(() => startupCreds);
       } catch (err) {
         logger.warn(`Slack is not connected (${err.message}); dashboard setup remains available`);
       }
@@ -212,11 +193,7 @@ async function start() {
     // Hot-reload on dashboard changes — no restart needed
     configStore.on('slackCredsChanged', async () => {
       try {
-        const creds = configStore.getSlackCreds();
-        await slackClient.reinitialize(creds);
-        await whitelistService.initialize();
-        await whitelistService.reload(configStore.dmAllowlistEntries());
-        cacheService.flush && cacheService.flush();
+        if (!await accounts.connect(() => configStore.getSlackCreds())) return;
         logger.info('Slack client hot-reloaded after credential change');
       } catch (err) {
         logger.error(`Slack hot-reload failed: ${err.message}`);
@@ -224,40 +201,11 @@ async function start() {
     });
     configStore.on('dmAllowlistChanged', async () => {
       try {
-        await whitelistService.reload(configStore.dmAllowlistEntries());
+        await accounts.current.whitelistService.reload(configStore.dmAllowlistEntries());
       } catch (err) {
         logger.error(`DM allowlist hot-reload failed: ${err.message}`);
       }
     });
-
-    // Initialize persistent cache if enabled
-    let persistentCacheService = null;
-    if (config.persistentCache.enabled) {
-      persistentCacheService = new PersistentCacheService();
-      await persistentCacheService.initialize();
-    }
-
-    // Build higher-level services
-    const channelService = new ChannelService(slackClient, cacheService, paginationService, whitelistService, new ChannelListStore(config.dataDir), new ChannelListStore(config.dataDir, 'channel-member-list.json'));
-    const messageService = new MessageService(slackClient, cacheService, paginationService, whitelistService, persistentCacheService);
-    const userService = new UserService(slackClient, cacheService, paginationService);
-    const searchService = new SearchService(slackClient, cacheService, messageService, whitelistService);
-    const mentionService = new MentionService(slackClient, cacheService, messageService, whitelistService);
-    const activityService = new ActivityService(slackClient, cacheService, messageService, whitelistService);
-
-    services = {
-      slackClient,
-      cacheService,
-      paginationService,
-      whitelistService,
-      channelService,
-      messageService,
-      userService,
-      searchService,
-      mentionService,
-      activityService,
-      persistentCacheService,
-    };
 
     let server;
     if (config.enableHttps) {
